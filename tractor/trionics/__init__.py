@@ -21,7 +21,6 @@ Sugary patterns for trio + tractor designs.
 from ._mngrs import (
     gather_contexts as gather_contexts,
     maybe_open_context as maybe_open_context,
-    maybe_open_nursery as maybe_open_nursery,
 )
 from ._broadcast import (
     AsyncReceiver as AsyncReceiver,
@@ -41,4 +40,7 @@ from ._taskc import (
 )
 from ._subproc import (
     supervise_run_process as supervise_run_process,
+)
+from ._tn import (
+    maybe_open_nursery as maybe_open_nursery,
 )
