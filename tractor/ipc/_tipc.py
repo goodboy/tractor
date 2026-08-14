@@ -67,10 +67,9 @@ from trio import (
     SocketListener,
 )
 
-from multiaddr import Multiaddr
 from tractor.msg import MsgCodec
 from tractor.log import get_logger
-from tractor.discovery._multiaddr import mk_maddr
+from tractor.discovery.types import TaggedTIPCAddress
 from tractor.ipc._transport import (
     MsgpackTransport,
 )
@@ -80,6 +79,7 @@ from tractor.runtime._state import (
 )
 
 if TYPE_CHECKING:
+    from multiaddr import Multiaddr
     from tractor.runtime._runtime import Actor
 
 
@@ -209,7 +209,7 @@ class TIPCAddress(
     maybe_ref: int|None = None
 
     proto_key: ClassVar[str] = 'tipc'
-    unwrapped_type: ClassVar[type] = tuple[str, int, int, int]
+    unwrapped_type: ClassVar[type] = tuple
     def_bindspace: ClassVar[int] = TIPC_CLUSTER_SCOPE
 
     # XXX, TIPC's `getsockname()` answers a `TIPC_ADDR_ID` port-id
@@ -256,7 +256,7 @@ class TIPCAddress(
     @classmethod
     def from_addr(
         cls,
-        addr: tuple[str, int, int, int],
+        addr: tuple|list,
     ) -> TIPCAddress:
         match addr:
             # our proto-keyed unwrapped form, w/ scope optional
@@ -304,7 +304,7 @@ class TIPCAddress(
                     f'{addr!r}\n'
                 )
 
-    def unwrap(self) -> tuple[str, int, int, int]:
+    def unwrap(self) -> TaggedTIPCAddress:
         # NOTE, proto-keyed (w/ the `multiaddr` proto spelling) so
         # `wrap_address()` can dispatch unambiguously against the
         # other backends' 2-tuple forms; see contract §1.1.
@@ -605,6 +605,8 @@ class MsgpackTIPCStream(MsgpackTransport):
 
     @property
     def maddr(self) -> Multiaddr|str:
+        from tractor.net import mk_maddr
+
         if not self.raddr:
             return '<unknown-peer>'
 

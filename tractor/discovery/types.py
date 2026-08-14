@@ -71,9 +71,17 @@ TaggedUDSAlias: TypeAlias = tuple[
     Literal['uds'],
     str,
 ]
+# The integers are the TIPC service type, instance, and scope.
+TaggedTIPCAddress: TypeAlias = tuple[
+    Literal['tipc'],
+    int,
+    int,
+    int,
+]
 TaggedAddress: TypeAlias = (
     TaggedTCPAddress
     |TaggedUnixAddress
+    |TaggedTIPCAddress
 )
 
 # Input-only compatibility forms retained for older callers and
@@ -176,6 +184,7 @@ __all__ = (
     'LegacyUnwrappedAddress',
     'TaggedAddress',
     'TaggedTCPAddress',
+    'TaggedTIPCAddress',
     'TaggedUDSAlias',
     'TaggedUnixAddress',
     'UnwrappedAddress',

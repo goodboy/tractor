@@ -26,6 +26,7 @@ from ..ipc._uds import (
     UDSAddress,
     HAS_UDS,
 )
+from ..ipc._tipc import TIPCAddress
 from .types import (
     Address as Address,
     AddressDeclaration,
@@ -37,7 +38,11 @@ from .types import (
 
 log = get_logger()
 
-_AddressType: TypeAlias = type[TCPAddress]|type[UDSAddress]
+_AddressType: TypeAlias = (
+    type[TCPAddress]
+    |type[UDSAddress]
+    |type[TIPCAddress]
+)
 
 # ?TODO? should we also include another 2 fields from our `Aid` msg
 # such that we include the runtime `Actor.uid` of `.name` and `.uuid`?
@@ -46,12 +51,14 @@ _AddressType: TypeAlias = type[TCPAddress]|type[UDSAddress]
 #   name"
 
 
-# the address types available on this host: TCP always, UDS only
-# where usable (`HAS_UDS`). Both registries derive from this single
-# list via each type's `proto_key`.
+# TCP and TIPC are importable everywhere. UDS is registered only
+# where `HAS_UDS` is true. TIPC socket availability is checked
+# separately at runtime. Both address tables use each type's
+# `proto_key` as their key.
 _address_protos: list[_AddressType] = [TCPAddress]
 if HAS_UDS:
     _address_protos.append(UDSAddress)
+_address_protos.append(TIPCAddress)
 
 _address_types: dict[str, _AddressType] = {
     cls.proto_key: cls
@@ -155,6 +162,16 @@ def wrap_address(
             [('unix' | 'uds'), str()]
         ):
             return UDSAddress.from_addr(addr)
+
+        # XXX, the explicitly proto-keyed form (spelled with the
+        # `multiaddr` proto name) which is where ALL backends
+        # should eventually land per the `UnwrappedAddress`
+        # migration note above.
+        #
+        # NOTE, a bare seq-pattern matches `list` too, which is
+        # what `msgpack` decodes our tuples back to.
+        case ('tipc', *_):
+            cls = TIPCAddress
 
         # classic network socket-address as tuple/list
         case (
