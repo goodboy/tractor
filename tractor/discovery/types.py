@@ -130,6 +130,12 @@ class Address(Protocol):
     proto_key: ClassVar[str]
     unwrapped_type: ClassVar[type]
 
+    # TCP uses `Endpoint.start_listener()` reconciliation to learn
+    # the port assigned by the kernel after a port-zero bind.
+    # Transports whose `getsockname()` reports a different address
+    # from the one peers can dial set this to `False`.
+    rebind_from_sockname: ClassVar[bool]
+
     # TODO, i feel like an `.is_bound()` is a better thing to
     # support?
     # Lke, what use does this have besides a noop and if it's not
