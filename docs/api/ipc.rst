@@ -4,21 +4,23 @@ IPC and logging
 Under every portal, context and stream sits a per-peer
 :class:`~tractor.Channel`: a msgpack-typed messaging link wrapping
 one OS transport connection. Transports are pluggable per actor
-via ``enable_transports=['tcp' | 'uds']`` — TCP is the default,
-UDS (unix domain sockets) gives you port-less, same-host IPC with
-kernel-provided peer credentials for free — and exactly **one**
-transport may currently be enabled per actor.
+via ``enable_transports=['tcp' | 'uds' | 'tipc']`` — TCP is the
+default, UDS (unix domain sockets) gives you port-less, same-host
+IPC with kernel-provided peer credentials for free, and TIPC is an
+opt-in linux cluster protocol where the address *is* a
+kernel-published service name (see :doc:`/guide/tipc`) — and
+exactly **one** transport may currently be enabled per actor.
 
 .. d2:: diagrams/runtime_stack.d2
    :caption: Where ``Channel`` sits in the runtime stack.
    :margin:
    :alt: layered runtime stack from app code down to transports
 
-Address declarations still accept the legacy ``(host, port)``
-TCP pair and ``(directory, filename)`` UDS pair. Wrapped addresses
-emit canonical, protocol-tagged tuples: ``('tcp', host, port)``
-and ``('unix', path)``. For the full layering story — transport
-protocols, the IPC server, address types and the msg loop — see
+Address declarations accept the legacy TCP pair ``(host, port)``
+and UDS pair ``(directory, filename)``. Wrapped addresses emit
+protocol-tagged tuples. TCP emits ``('tcp', host, port)``, UDS
+emits ``('unix', path)``, and TIPC emits
+``('tipc', stype, instance, scope)``. See
 :doc:`/explain/architecture`.
 
 .. currentmodule:: tractor
