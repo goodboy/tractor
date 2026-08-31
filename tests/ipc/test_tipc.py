@@ -8,7 +8,9 @@ the pure address-algebra cases run everywhere.
 '''
 from __future__ import annotations
 import errno
+from pathlib import Path
 import struct
+from types import SimpleNamespace
 from socket import (
     SOCK_STREAM,
     SOL_SOCKET,
@@ -303,7 +305,10 @@ def test_wrap_address_dispatches_on_the_proto_key():
     # 2-element address, not a malformed proto-keyed TIPC one.
     uds: UDSAddress = wrap_address(('tipc', 'actor.sock'))
     assert isinstance(uds, UDSAddress)
-    assert UDSAddress.unwrapped_type == tuple[str, str]
+    assert uds.unwrap() == (
+        'unix',
+        str(Path('tipc') / 'actor.sock'),
+    )
 
 
 def test_maddr_roundtrip():

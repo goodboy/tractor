@@ -252,26 +252,31 @@ def test_discovery_types_are_dependency_neutral():
     Annotation-only imports previously rebound unavailable model names
     to `Any` so `get_type_hints()` could resolve them. That test only
     verified its own workaround and hid the `_addr`/transport import
-    cycle. Import the canonical declarations in a cold interpreter and
-    prove they do not pull in optional networking modules. Then prove
-    each implementation imports the same real declarations instead of
-    substituting `Any` under the model names.
+    cycle. Import the canonical declarations and the TIPC transport
+    in a cold interpreter to verify that TIPC shares the canonical
+    address type and keeps optional networking modules unloaded.
+    Check that the other implementations share their canonical
+    types too.
 
     '''
     cold = run_cold_import(
         'import json, sys; '
         'from tractor.discovery import types; '
+        'from tractor.ipc import _tipc; '
         'blocked = ('
         '"multiaddr", "multibase", "pyroute2", '
         '"tractor.discovery._multiaddr", "tractor.net", '
         '"tractor.net._bindspace", "tractor.net._tunnel"); '
         'print(json.dumps({'
         '"address_module": types.Address.__module__, '
+        '"canonical_tipc_type": '
+        '_tipc.TaggedTIPCAddress is types.TaggedTIPCAddress, '
         '"blocked": [name for name in blocked '
         'if name in sys.modules]}))'
     )
     assert cold == {
         'address_module': 'tractor.discovery.types',
+        'canonical_tipc_type': True,
         'blocked': [],
     }
 
