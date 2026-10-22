@@ -39,6 +39,7 @@ import trio
 
 from .runtime import _runtime
 from .discovery._registry import Registrar
+from .discovery._backend import DiscoveryConfig
 from .devx import (
     debug,
     _frame_stack,
@@ -197,6 +198,7 @@ async def open_root_actor(
     # NOTE: allow caller to ensure that only one registry exists
     # and that this call creates it.
     ensure_registry: bool = False,
+    discovery: DiscoveryConfig|None = None,
 
     hide_tb: bool = True,
 
@@ -239,6 +241,14 @@ async def open_root_actor(
             f'_registry_addrs: {registry_addrs!r}\n'
         )
 
+    discovery = discovery or DiscoveryConfig()
+    use_tipc_discovery: bool = discovery.backend == 'tipc'
+    if use_tipc_discovery and (registry_addrs or ensure_registry):
+        raise ValueError(
+            'TIPC discovery does not use registry_addrs or '
+            'ensure_registry; select its service_type instead.'
+        )
+
     # debug.mk_pdb().set_trace()
     async with maybe_block_bp(
         debug_mode=debug_mode,
@@ -249,9 +259,17 @@ async def open_root_actor(
         else:
             _state._runtime_vars['_enable_tpts'] = enable_transports
 
+        if not enable_transports:
+            raise RuntimeError(
+                f'At least one IPC transport is required!\n'
+                f'enable_transports={enable_transports!r}\n'
+            )
+
         # TODO! support multi-tpts per actor!
         # Bo
-        if not len(enable_transports) == 1:
+        # TIPC discovery already advertises multiple IPC listeners;
+        # retain this restriction for the original registrar path.
+        if len(enable_transports) != 1 and not use_tipc_discovery:
             raise RuntimeError(
                 f'No multi-tpt support yet!\n'
                 f'enable_transports={enable_transports!r}\n'
@@ -363,14 +381,18 @@ async def open_root_actor(
             _spawn.try_set_start_method(start_method)
 
         # XXX expect pre-unwrapped registrar addrs.
+        _state._runtime_vars['_discovery'] = {
+            field: getattr(discovery, field)
+            for field in discovery.__struct_fields__
+        }
         uw_reg_addrs = registry_addrs
-        if not uw_reg_addrs:
+        if not uw_reg_addrs and not use_tipc_discovery:
             uw_reg_addrs: list[UnwrappedAddress] = default_lo_addrs(
                 enable_transports
             )
 
         # must exist by now since all below code is dependent
-        assert uw_reg_addrs
+        uw_reg_addrs = uw_reg_addrs or []
         registry_addrs: list[Address] = [
             wrap_address(uw_addr)
             for uw_addr in uw_reg_addrs
@@ -451,10 +473,13 @@ async def open_root_actor(
 
         ponged_addrs: list[Address]
         occupied_addrs: list[Address]
-        (
-            ponged_addrs,
-            occupied_addrs,
-        ) = await _probe_registry_addrs(uw_reg_addrs)
+        if use_tipc_discovery:
+            ponged_addrs, occupied_addrs = [], []
+        else:
+            (
+                ponged_addrs,
+                occupied_addrs,
+            ) = await _probe_registry_addrs(uw_reg_addrs)
 
         if (
             not ponged_addrs
@@ -478,7 +503,23 @@ async def open_root_actor(
 
         # ------ NON-REGISTRAR ------
         # create a new root-actor instance.
-        if ponged_addrs:
+        if use_tipc_discovery:
+            actor = _runtime.Actor(
+                name=name or 'anonymous',
+                uuid=mk_uuid(),
+                loglevel=loglevel,
+                enable_modules=enable_modules,
+            )
+            if not tpt_bind_addrs:
+                from .discovery._addr import get_address_cls
+
+                tpt_bind_addrs = [
+                    get_address_cls(proto).get_random()
+                    for proto in enable_transports
+                ]
+            header = '-> Opening TIPC discovery actor @ '
+
+        elif ponged_addrs:
             if ensure_registry:
                 raise RuntimeError(
                      f'Failed to open `{name}`@{ponged_addrs}: '
@@ -714,6 +755,7 @@ async def open_root_actor(
             # harness)!
             _state._runtime_vars['_root_addrs'].clear()
             _state._runtime_vars['_root_mailbox'] = None
+            _state._runtime_vars.pop('_discovery', None)
 
             _state._current_actor = None
             _state._last_actor_terminated = actor

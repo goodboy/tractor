@@ -901,6 +901,8 @@ class TIPCNameEvent(
     addr: TIPCAddress
     node: int
     ref: int
+    # Preserve kernel ranges for consumers beyond singleton actors.
+    upper: int|None = None
 
     def __repr__(self) -> str:
         return (
@@ -998,8 +1000,8 @@ def _decode_name_event(
 
     return TIPCNameEvent(
         kind=kind,
-        # NOTE, `tractor` only ever publishes *singleton* ranges
-        # (`lower == upper`) so the lower bound IS the instance.
+        # Actor listeners publish singleton ranges; other consumers
+        # retain the full interval through `TIPCNameEvent.upper`.
         #
         # XXX the event carries NO scope — do not fabricate one
         # from caller context and present it as observed data.
@@ -1010,6 +1012,7 @@ def _decode_name_event(
         ),
         node=node,
         ref=ref,
+        upper=found_upper,
     )
 
 
