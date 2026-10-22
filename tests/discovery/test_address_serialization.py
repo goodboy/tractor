@@ -3,7 +3,6 @@ Canonical tagged-address decoding and legacy input compatibility.
 
 '''
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import trio
@@ -131,25 +130,23 @@ def test_registrar_stores_canonical_addresses(
     address for the replacement actor.
 
     '''
-    registrar = SimpleNamespace(
-        _registry={},
-        _waiters={},
+    registrar: Registrar = Registrar(
+        name='registrar',
+        uuid='test-address-serialization',
     )
     old_uid = ('old', 'old-uid')
     new_uid = ('new', 'new-uid')
 
     async def register_both():
-        await Registrar.register_actor(
-            registrar,
-            old_uid,
-            legacy,
+        await registrar.register_actor(
+            uid=old_uid,
+            addr=legacy,
         )
         assert registrar._registry[old_uid] == [canonical]
 
-        await Registrar.register_actor(
-            registrar,
-            new_uid,
-            canonical,
+        await registrar.register_actor(
+            uid=new_uid,
+            addr=canonical,
         )
 
     trio.run(register_both)
@@ -199,20 +196,22 @@ def test_registrar_deletes_equivalent_address_forms(
     the deletion boundary without requiring a mixed-version tree.
 
     '''
-    registrar = SimpleNamespace(
-        _registry={},
-        _waiters={},
+    registrar: Registrar = Registrar(
+        name='registrar',
+        uuid='test-address-serialization',
     )
     uid = ('service', 'service-uid')
     canonical = wrap_address(declaration).unwrap()
 
     async def register_then_delete():
-        await Registrar.register_actor(registrar, uid, declaration)
+        await registrar.register_actor(
+            uid=uid,
+            addr=declaration,
+        )
         assert registrar._registry == {uid: [canonical]}
 
-        deleted_uid = await Registrar.delete_addr(
-            registrar,
-            container(declaration),
+        deleted_uid = await registrar.delete_addr(
+            addr=container(declaration),
         )
         assert deleted_uid == uid
         assert registrar._registry == {}

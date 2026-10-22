@@ -261,6 +261,7 @@ class Actor:
             is_registrar=self.is_registrar,
         )
         self._task: trio.Task|None = None
+        self._discovery = None
 
         # state
         self._cancel_complete = trio.Event()
@@ -1815,6 +1816,19 @@ async def async_main(
                 # TODO, just read direct from ipc_server?
                 accept_addrs: list[UnwrappedAddress] = actor.accept_addrs
 
+                from ..discovery._backend import (
+                    local_location,
+                    serve_actor_discovery,
+                )
+
+                if _state._runtime_vars.get('_discovery', {}).get(
+                    'backend',
+                ) == 'tipc':
+                    await service_tn.start(
+                        serve_actor_discovery,
+                        actor,
+                    )
+
                 # Register with the registrar if we're told its addr
                 log.runtime(
                     f'Registering `{actor.name}` => {pformat(accept_addrs)}\n'
@@ -1848,6 +1862,7 @@ async def async_main(
                                 'register_actor',
                                 uid=actor.aid.uid,
                                 addr=accept_addr.unwrap(),
+                                location=local_location(),
                             )
 
                     is_registered: bool = True

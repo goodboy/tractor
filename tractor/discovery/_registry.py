@@ -27,6 +27,7 @@ name-to-address mappings so peers can discover each other.
 '''
 from __future__ import annotations
 
+import msgspec
 import trio
 
 from ..runtime._runtime import Actor
@@ -34,6 +35,11 @@ from ._addr import (
     UnwrappedAddress,
     Address,
     wrap_address,
+)
+from ._backend import (
+    ActorRecord,
+    DiscoverySnapshot,
+    Location,
 )
 from ..devx import debug
 from ..log import get_logger
@@ -95,6 +101,9 @@ class Registrar(Actor):
             list[trio.Event|tuple[str, str]]
         ] = {}
 
+        self._locations: dict[tuple[str, str], Location] = {}
+        self._discovery_revision: int = 0
+        self._discovery_changed: trio.Event = trio.Event()
         super().__init__(*args, **kwargs)
 
     async def find_actor(
@@ -173,7 +182,8 @@ class Registrar(Actor):
     async def register_actor(
         self,
         uid: tuple[str, str],
-        addr: UnwrappedAddress
+        addr: UnwrappedAddress,
+        location: Location|None = None,
     ) -> None:
         uid = name, hash = (
             str(uid[0]),
@@ -184,7 +194,9 @@ class Registrar(Actor):
             # should never be 0-dynamic-os-alloc
             await debug.pause()
 
-        addr_tup: tuple = waddr.unwrap()
+        addr_tup: UnwrappedAddress = waddr.unwrap()
+        if location is not None:
+            self._locations[uid] = tuple(location)
 
         # Evict stale entries: if a *different* uid claims
         # this addr (e.g. after unclean shutdown or
@@ -198,12 +210,15 @@ class Registrar(Actor):
                 other_addrs.remove(addr_tup)
                 if not other_addrs:
                     del self._registry[other_uid]
+                    self._locations.pop(other_uid, None)
                 break
 
         # Append to this uid's addr list (avoid duplicates)
         entry: list = self._registry.setdefault(uid, [])
         if addr_tup not in entry:
             entry.append(addr_tup)
+
+        self._notify_discovery()
 
         # pop and signal all waiter events
         events = self._waiters.pop(name, [])
@@ -220,9 +235,11 @@ class Registrar(Actor):
 
     ) -> None:
         uid = (str(uid[0]), str(uid[1]))
+        self._locations.pop(uid, None)
         entry: list|None = self._registry.pop(
             uid, None
         )
+        self._notify_discovery()
         if entry is None:
             log.warning(
                 f'Request to de-register'
@@ -247,8 +264,10 @@ class Registrar(Actor):
                 # has no remaining addrs.
                 if not addrs:
                     del self._registry[_uid]
+                    self._locations.pop(_uid, None)
                 break
 
+        self._notify_discovery()
         if uid:
             report: str = (
                 'Deleting registry-entry for,\n'
@@ -264,6 +283,64 @@ class Registrar(Actor):
             f'{addr!r}@{uid!r}'
         )
         return uid
+
+
+    def _notify_discovery(self) -> None:
+        '''
+        Wake discovery clients after a registrar membership change.
+
+        '''
+        self._discovery_revision += 1
+        self._discovery_changed.set()
+        self._discovery_changed = trio.Event()
+
+    async def register_discovery(self, record: bytes) -> None:
+        '''
+        Replace one complete versioned actor record over registrar RPC.
+
+        '''
+        decoded: ActorRecord = msgspec.msgpack.decode(
+            record,
+            type=ActorRecord,
+        )
+        if decoded.version != 1 or not decoded.endpoints:
+            raise ValueError('unsupported discovery record')
+        self._registry.pop(decoded.uid, None)
+        endpoint: UnwrappedAddress
+        for endpoint in decoded.endpoints:
+            await self.register_actor(
+                decoded.uid,
+                endpoint,
+                location=decoded.location,
+            )
+
+    async def discovery_snapshot(
+        self,
+        after: int|None = None,
+    ) -> bytes:
+        '''
+        Return membership, optionally waiting for a newer revision.
+
+        The event is captured before awaiting, so publication between
+        the client snapshot and this call cannot lose a wakeup.
+        Cancellation owns no persistent per-client waiter entry.
+
+        '''
+        while after == self._discovery_revision:
+            changed: trio.Event = self._discovery_changed
+            await changed.wait()
+        records: tuple[ActorRecord, ...] = tuple(
+            ActorRecord(
+                uid=uid,
+                endpoints=tuple(addrs),
+                location=self._locations.get(uid, ('unknown', 0, 0)),
+            )
+            for uid, addrs in self._registry.items()
+        )
+        return msgspec.msgpack.encode(DiscoverySnapshot(
+            records=records,
+            revision=self._discovery_revision,
+        ))
 
 
 # Backward compat alias

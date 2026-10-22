@@ -61,6 +61,7 @@ from ..msg.types import Aid
 
 if TYPE_CHECKING:
     from ..runtime._runtime import Actor
+    from ._backend import ActorRecord, DiscoverySession
 
 
 log = get_logger()
@@ -387,6 +388,21 @@ async def query_actor(
             'The current actor IS the registry!?'
         )
 
+    session: DiscoverySession|None = getattr(actor, '_discovery', None)
+    if session is not None and regaddr is None:
+        from ._backend import select_endpoints
+        from ..runtime._state import current_ipc_protos
+
+        records: tuple[ActorRecord, ...] = (
+            await session.snapshot()
+        ).find(name)
+        address: UnwrappedAddress|None = (
+            select_endpoints(records[0], current_ipc_protos())[0]
+            if records else None
+        )
+        yield address, None
+        return
+
     maybe_peers: list[Channel]|None = get_peer_by_name(name)
     if maybe_peers:
         yield maybe_peers[0].raddr, None
@@ -486,6 +502,31 @@ async def find_actor(
     matching actor known to the registrar.
 
     '''
+    actor: Actor = current_actor()
+    session: DiscoverySession|None = getattr(actor, '_discovery', None)
+    if session is not None and registry_addrs is None:
+        from contextlib import AsyncExitStack
+        from ._backend import open_discovered_portal
+
+        records: tuple[ActorRecord, ...] = (
+            await session.snapshot()
+        ).find(name)
+        if not records:
+            if raise_on_none:
+                raise LookupError(name)
+            yield None
+            return
+        stack: AsyncExitStack
+        async with AsyncExitStack() as stack:
+            portals: list[Portal] = []
+            record: ActorRecord
+            for record in records[:1] if only_first else records:
+                portals.append(await stack.enter_async_context(
+                    open_discovered_portal(record),
+                ))
+            yield portals[0] if only_first else portals
+        return
+
     # optimization path, use any pre-existing peer channel
     maybe_peers: list[Channel]|None = get_peer_by_name(name)
     if maybe_peers and only_first:
@@ -559,6 +600,16 @@ async def wait_for_actor(
 
     '''
     actor: Actor = current_actor()
+
+    session: DiscoverySession|None = getattr(actor, '_discovery', None)
+    if session is not None and registry_addr is None:
+        from ._backend import open_discovered_portal
+
+        records: tuple[ActorRecord, ...] = await session.wait_for(name)
+        portal: Portal
+        async with open_discovered_portal(records[0]) as portal:
+            yield portal
+        return
 
     # optimization path, use any pre-existing peer channel
     maybe_peers: list[Channel]|None = get_peer_by_name(name)

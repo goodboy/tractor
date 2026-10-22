@@ -20,3 +20,12 @@ Actor discovery and registrar implementation package.
 Network declarations and helpers are public from `tractor.net`.
 
 '''
+from ._backend import (
+    ActorRecord as ActorRecord,
+    DiscoveryConfig as DiscoveryConfig,
+    DiscoveryIdentityError as DiscoveryIdentityError,
+    DiscoverySession as DiscoverySession,
+    DiscoverySnapshot as DiscoverySnapshot,
+    NoReachableEndpoint as NoReachableEndpoint,
+    open_discovery as open_discovery,
+)
