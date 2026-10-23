@@ -2,7 +2,7 @@
 # https://pyproject-nix.github.io/pyproject.nix/templates.html#impure
 # https://github.com/pyproject-nix/pyproject.nix/blob/master/templates/impure/flake.nix
 {
-  description = "An impure overlay (w dev-shell) using `uv`";
+  description = "Tractor development and Linux deployment environments";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -13,8 +13,28 @@
     let
       inherit (nixpkgs) lib;
       forAllSystems = lib.genAttrs lib.systems.flakeExposed;
+      forLinuxSystems = lib.genAttrs [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
     in
     {
+      overlays.default = import ./nix/overlay.nix;
+      nixosModules.tipc = import ./nix/tipc.nix;
+      devenvModules.deployment = import ./nix/devenv.nix;
+
+      packages = forLinuxSystems (system: {
+        deployment-tools = nixpkgs.legacyPackages.${system}.callPackage
+          ./nix/deployment-tools.nix {};
+      });
+      apps = forLinuxSystems (system: {
+        tipc-check = {
+          type = "app";
+          program = "${nixpkgs.legacyPackages.${system}.callPackage
+            ./nix/deployment-tools.nix {}}/bin/tractor-tipc-check";
+        };
+      });
+
       devShells = forAllSystems (
         system:
         let
@@ -83,6 +103,12 @@
               echo "[docs] d2 $(d2 --version) on PATH \
               — build via: uv run --group docs make -C docs html"
             '';
+          };
+        } // lib.optionalAttrs pkgs.stdenv.isLinux {
+          deployment = pkgs.mkShell {
+            packages = [
+              (pkgs.callPackage ./nix/deployment-tools.nix {})
+            ];
           };
         }
       );
