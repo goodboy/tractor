@@ -389,11 +389,24 @@ def do_ctlc(
 
     # expect repl UX to reprint the prompt after every
     # ctrl-c send.
-    # XXX: no idea but, in CI this never seems to work even on 3.10 so
-    # needs some further investigation potentially...
-    expect_prompt: bool = not _ci_env,
+    expect_prompt: bool = True,
 
 ) -> str|None:
+
+    '''
+    Consume the debugger's replacement prompt after each SIGINT.
+
+    ``do_ctlc()`` previously left those prompts unread under CI.
+    The next command's ``child.expect(PROMPT)`` then matched a
+    stale SIGINT prompt before its new debugger stop, making the
+    surrounding crash and actor-identity assertions fail. Wait
+    for each signal's prompt before sending another signal or
+    returning control to the caller's next debugger command.
+
+    ``expect_prompt=False`` remains available when the caller
+    interrupts application execution and expects process exit.
+
+    '''
 
     before: str|None = None
     delay = delay or 0.1
@@ -403,7 +416,7 @@ def do_ctlc(
         time.sleep(delay)
         child.sendcontrol('c')
 
-        # TODO: figure out why this makes CI fail..
+        # Consume the SIGINT prompt before the next debugger command.
         # if you run this test manually it works just fine..
         if expect_prompt:
             time.sleep(delay)
