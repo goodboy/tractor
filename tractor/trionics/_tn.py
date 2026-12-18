@@ -27,13 +27,11 @@ from contextlib import (
 )
 from types import ModuleType
 from typing import (
-    Any,
     AsyncGenerator,
     TYPE_CHECKING,
 )
 
 import trio
-from tractor.log import get_logger
 
 # from ._beg import (
 #     collapse_eg,
@@ -41,8 +39,6 @@ from tractor.log import get_logger
 
 if TYPE_CHECKING:
     from tractor import ActorNursery
-
-log = get_logger(__name__)
 
 
 # ??TODO? is this even a good idea??
@@ -77,18 +73,27 @@ async def maybe_open_nursery(
     lib: ModuleType = trio,
     loose: bool = False,
 
-    **kwargs,  # proxy thru
+    # The keyword arguments depend on `lib.open_nursery()`.
+    **kwargs: object,
 
-) -> AsyncGenerator[trio.Nursery, Any]:
+) -> AsyncGenerator[trio.Nursery|ActorNursery]:
     '''
-    Create a new nursery if None provided.
+    Borrow an existing nursery or open and join a new one.
 
-    Blocks on exit as expected if no input nursery is provided.
+    - A supplied ``nursery`` keeps its owner's cancellation policy
+      and stays open when the borrower exits.
+
+    - Only a new ``trio.Nursery`` takes the ``shield`` setting.
+      ``tractor.ActorNursery`` has no public ``cancel_scope``.
 
     '''
     if nursery is not None:
         yield nursery
-    else:
-        async with lib.open_nursery(**kwargs) as tn:
+        return
+
+    tn: trio.Nursery|ActorNursery
+    async with lib.open_nursery(**kwargs) as tn:
+        if isinstance(tn, trio.Nursery):
             tn.cancel_scope.shield = shield
-            yield tn
+
+        yield tn
