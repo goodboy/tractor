@@ -9,6 +9,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager as acm
 from functools import partial
+import sys
 from types import TracebackType
 from typing import (
     Literal,
@@ -749,6 +750,83 @@ def test_per_call_override_and_fallback(
             assert await fallback.wait_for_result() == 'done'
 
         assert names == ['managed', 'next']
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='mode',
+    argvalues=['disabled', 'sync', 'async'],
+)
+def test_crash_repl(
+    mode: Literal['disabled', 'sync', 'async'],
+) -> None:
+    '''
+    Run the selected REPL in the failing child only in debug mode.
+
+    - A fixed ``pdbp.xpm()`` call can't run an async debugger.
+      Bind ``hide_tb`` on a stand-in for ``tractor.pause`` and
+      check ``sys.exception()`` after a checkpoint. This catches
+      both an unawaited hook and loss of the exception context.
+
+    - Check the calls immediately after ``TaskHandle.join()``. The
+      hook must have finished exactly once, or not run at all with
+      debugging off. Either way the handle retains the child error.
+
+    '''
+    fault: ValueError = ValueError('child crashed')
+    calls: list[tuple[Task, BaseException|None]] = []
+
+    def record() -> None:
+        '''
+        Observe the debugger's task and active exception.
+
+        '''
+        calls.append((current_task(), sys.exception()))
+
+    async def pause(*, hide_tb: bool) -> None:
+        '''
+        Model an async pause with a caller-bound option.
+
+        '''
+        assert not hide_tb
+        await trio.lowlevel.checkpoint()
+        record()
+
+    async def fail() -> None:
+        '''
+        Crash after the supervisor has handed off the handle.
+
+        '''
+        raise fault
+
+    async def main() -> None:
+        '''
+        Observe hook completion without opening a real debugger.
+
+        '''
+        repl_fn: Callable[[], Awaitable[None]|None] = record
+        if mode == 'async':
+            repl_fn = partial(pause, hide_tb=False)
+
+        tm: TaskMngr
+        async with open_taskman(
+            supervisor=partial(
+                one_cancels_one,
+                debug_mode=mode != 'disabled',
+                repl_fn=repl_fn,
+            ),
+        ) as tm:
+            handle: TaskHandle[None] = await tm.start_soon(
+                async_fn=fail,
+            )
+            await handle.join()
+            assert handle.maybe_error is fault
+            if mode == 'disabled':
+                assert not calls
+
+            else:
+                assert calls == [(handle.lowlevel_task, fault)]
 
     _run(main)
 

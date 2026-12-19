@@ -51,6 +51,7 @@ from outcome import (
     Value,
     acapture,
 )
+import pdbp
 import trio
 from trio import (
     CancelScope,
@@ -367,9 +368,19 @@ async def one_cancels_all(
 async def add_task_handle_and_crash_handling(
     nursery: Nursery,
     debug_mode: bool = False,
+    *,
+    repl_fn: Callable[[], Awaitable[None]|None] = pdbp.xpm,
 ) -> AsyncGenerator[_Handle]:
     '''
-    Isolate ordinary runtime failures, optionally entering ``pdbp``.
+    Isolate ordinary runtime failures and optionally enter a REPL.
+
+    - With ``debug_mode=True``, call ``repl_fn()`` in the failing
+      task's exception handler. Await async hooks before waking
+      joiners. The default ``pdbp.xpm`` runs synchronously.
+
+    - Bind debugger options with ``functools.partial``. Inside an
+      actor, ``tractor.pause`` stops here and ``tractor.post_mortem``
+      inspects the child's traceback.
 
     '''
     task: Task = current_task()
@@ -382,9 +393,12 @@ async def add_task_handle_and_crash_handling(
         yield TaskHandle(lowlevel_task=task)
     except Exception:
         if debug_mode:
-            import pdbp
             log.exception(msg=f'{name} crashed!')
-            pdbp.xpm()
+            # Post-mortem REPLs need the active exception even
+            # across checkpoints, so await in this same handler.
+            post_mortem: Awaitable[None]|None = repl_fn()
+            if post_mortem is not None:
+                await post_mortem
 
     finally:
         log.info(
