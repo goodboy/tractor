@@ -524,7 +524,7 @@ class TaskMngr(
           nursery afterwards.
 
         '''
-        nursery: Nursery = self._tn
+        tn: Nursery = self._tn
         if supervisor is None:
             supervisor = self.supervisor
 
@@ -550,7 +550,7 @@ class TaskMngr(
             required: BaseException|None = None
             try:
                 candidate: _Handle
-                async with supervisor(nursery=nursery) as candidate:
+                async with supervisor(nursery=tn) as candidate:
                     try:
                         handle = _validate_handle(candidate, task)
                         self._handles.append(handle)
@@ -565,7 +565,7 @@ class TaskMngr(
                         # the starter resumes. Only ordinary failures
                         # after this transfer are policy decisions.
                         if (
-                            task.parent_nursery is not nursery
+                            task.parent_nursery is not tn
                             or
                             not isinstance(exc, Exception)
                         ):
@@ -619,7 +619,7 @@ class TaskMngr(
             name = async_fn
 
         value: S = await start_or_cancel(
-            nursery=nursery,
+            nursery=tn,
             async_fn=run_child,
             name=name,
         )

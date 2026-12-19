@@ -362,11 +362,11 @@ def test_start_transfers_ownership_at_readiness() -> None:
 
             '''
             task: Task = current_task()
-            startup_nursery: Nursery|None = task.parent_nursery
+            startup_tn: Nursery|None = task.parent_nursery
             entered.set()
             await ready.wait()
             task_status.started(value=task)
-            assert task.parent_nursery is not startup_nursery
+            assert task.parent_nursery is not startup_tn
             await release.wait()
             return 'finished'
 
@@ -1242,9 +1242,9 @@ def test_cancel_nested_nursery(
         Ensure two tasks receive the same private cancellation.
 
         '''
-        nursery: Nursery
-        async with trio.open_nursery() as nursery:
-            await nursery.start(async_fn=descendant)
+        tn: Nursery
+        async with trio.open_nursery() as tn:
+            await tn.start(async_fn=descendant)
             task_status.started()
             await trio.sleep_forever()
 
