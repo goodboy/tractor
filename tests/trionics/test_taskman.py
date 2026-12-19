@@ -1,0 +1,1671 @@
+'''
+Local Trio startup, per-child supervision and repeatable outcomes.
+
+'''
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+)
+from contextlib import asynccontextmanager as acm
+from functools import partial
+from types import TracebackType
+from typing import (
+    Literal,
+    cast,
+)
+
+from outcome import (
+    Error,
+    Value,
+)
+import pytest
+import trio
+from trio import (
+    CancelScope,
+    Event,
+    Nursery,
+    TaskStatus,
+)
+from trio.lowlevel import (
+    Task,
+    current_task,
+)
+from trio.testing import wait_all_tasks_blocked
+
+from tractor.trionics import (
+    Supervisor,
+    TaskCancelled,
+    TaskHandle,
+    TaskMngr,
+    Unresolved,
+    one_cancels_all,
+    one_cancels_one,
+    open_taskman,
+)
+
+
+type Handle = TaskHandle[object]
+type ObservationError = TaskCancelled|ValueError
+
+# Only a deadlock backstop. Events, not deadlines, order the tasks.
+_DEADLOCK_TIMEOUT_SECS: float = 5
+
+
+def _run(
+    main: Callable[[], Awaitable[None]],
+) -> None:
+    '''
+    Run one Trio scenario with a backstop for stranded waiters.
+
+    '''
+    async def bounded() -> None:
+        '''
+        Bound the entire scenario, including nursery teardown.
+
+        '''
+        with trio.fail_after(seconds=_DEADLOCK_TIMEOUT_SECS):
+            await main()
+
+    trio.run(async_fn=bounded)
+
+
+async def _gated(
+    release: Event,
+    value: object,
+    *,
+    task_status: TaskStatus[None],
+) -> object:
+    '''
+    Report readiness but withhold the return value until released.
+
+    '''
+    task_status.started()
+    await release.wait()
+    return value
+
+
+async def _park_until_cancelled(
+    *,
+    task_status: TaskStatus[None],
+) -> None:
+    '''
+    Report readiness and wait for cancellation by the parent scope.
+
+    '''
+    task_status.started()
+    await trio.sleep_forever()
+
+
+@pytest.mark.parametrize(
+    argnames='value',
+    argvalues=[
+        pytest.param(None, id='returned-none'),
+        pytest.param(0, id='returned-zero'),
+        pytest.param(ValueError('a value'), id='returned-exception'),
+    ],
+)
+def test_independent_waiters(
+    value: object,
+) -> None:
+    '''
+    Completing task A must not wake readers of task B.
+
+    - A shared ``TaskHandle._exited`` woke B's first reader into a
+      ``ValueError`` and let later readers see a premature ``None``.
+      Park one reader before releasing A and another after joining
+      it. ``wait_all_tasks_blocked()`` drains runnable tasks at both
+      boundaries while B's ``release`` event stays unset.
+
+    - After A finishes, ``TaskMngr.handles`` must still include A
+      and B in that order. Both readers must wait for B.
+
+    - A later read must also work: ``None`` and zero are valid
+      results, and returning an exception is not the same as raising
+      it. Consuming the original box must not invalidate the handle.
+
+    '''
+    async def main() -> None:
+        '''
+        Join A between two attempts to read B's pending result.
+
+        '''
+        first: Event = Event()
+        release: Event = Event()
+        results: list[object] = []
+        tm: TaskMngr
+        readers: Nursery
+        async with (
+            open_taskman() as tm,
+            trio.open_nursery() as readers,
+        ):
+            a: Handle = await tm.start(
+                async_fn=partial(
+                    _gated,
+                    release=first,
+                    value='A',
+                ),
+            )
+            # Exercise positional forwarding through `start()` too.
+            b: Handle = await tm.start(
+                _gated,
+                release,
+                value,
+            )
+            assert b.started_val is None
+            assert tuple(b) == (b, None)
+
+            async def read_b() -> None:
+                '''
+                Record only completed reads of B.
+
+                '''
+                results.append(await b.wait_for_result())
+
+            readers.start_soon(async_fn=read_b)
+            await wait_all_tasks_blocked()
+            first.set()
+            assert await a.wait_for_result() == 'A'
+
+            readers.start_soon(async_fn=read_b)
+            await wait_all_tasks_blocked()
+            assert not results
+            assert tm.handles == (a, b)
+            assert not b.has_outcome
+            assert b.maybe_outcome is Unresolved
+            assert b.maybe_result is Unresolved
+            assert b.maybe_error is Unresolved
+            release.set()
+
+        assert results == [value, value]
+        assert b.has_outcome
+        assert b.maybe_result is value
+        assert b.maybe_error is Unresolved
+        box: Value[object]|Error = await b.wait_for_outcome()
+        assert isinstance(box, Value)
+        assert box is b.maybe_outcome
+        assert box.unwrap() is value
+        assert b.maybe_result is value
+        assert await b.wait_for_result() is value
+        await b.cancel()
+        assert not b.cancel_called
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='cancel',
+    argvalues=[
+        pytest.param(True, id='individual-cancellation'),
+        pytest.param(False, id='isolated-child-failure'),
+    ],
+)
+def test_failed_child_notifies_every_reader(
+    cancel: bool,
+) -> None:
+    '''
+    Failure and cancellation must both wake waiters after cleanup.
+
+    - Unwrapping ``outcome.Error`` before setting
+      ``TaskHandle._exited`` stranded observers when the child's
+      own scope caught cancellation. Park two readers, then cancel
+      only that handle or set ``crash`` to let the child raise.
+      A sibling must still run to normal completion.
+
+    - Check ``cleaned`` in each reader. Replay the original error
+      without accumulating earlier reader frames, even after direct
+      consumption of the box. Only cancellation gets fresh wrappers
+      so Trio cannot cancel the readers' own nursery by mistake.
+
+    '''
+    async def main() -> None:
+        '''
+        Compare simultaneous reads with one after nursery exit.
+
+        '''
+        crash: Event = Event()
+        cleaned: Event = Event()
+        release: Event = Event()
+        fault: ValueError = ValueError('child failed')
+        errors: list[ObservationError] = []
+        depths: list[int] = []
+        expected: type[ObservationError] = ValueError
+        if cancel:
+            expected = TaskCancelled
+
+        async def child(
+            *,
+            task_status: TaskStatus[None],
+        ) -> None:
+            '''
+            Mark cleanup on both cancellation and explicit failure.
+
+            '''
+            try:
+                task_status.started()
+                await crash.wait()
+                raise fault
+
+            finally:
+                cleaned.set()
+
+        tm: TaskMngr
+        readers: Nursery
+        async with (
+            open_taskman(supervisor=one_cancels_one) as tm,
+            trio.open_nursery() as readers,
+        ):
+            sibling: Handle = await tm.start(
+                async_fn=partial(
+                    _gated,
+                    release=release,
+                    value='alive',
+                ),
+            )
+            handle: TaskHandle[None] = await tm.start(
+                async_fn=child,
+            )
+
+            async def observe() -> None:
+                '''
+                Compare exception identity and traceback depth.
+
+                '''
+                caught: pytest.ExceptionInfo[ObservationError]
+                with pytest.raises(
+                    expected_exception=expected,
+                ) as caught:
+                    await handle.wait_for_result()
+
+                assert cleaned.is_set()
+                errors.append(caught.value)
+                tb: TracebackType|None = caught.value.__traceback__
+                depth: int = 0
+                while tb is not None:
+                    depth += 1
+                    tb = tb.tb_next
+
+                depths.append(depth)
+
+            readers.start_soon(async_fn=observe)
+            readers.start_soon(async_fn=observe)
+            await wait_all_tasks_blocked()
+            if cancel:
+                handle.cancel_nowait()
+                assert handle.cancel_called
+                assert not handle.cancelled_caught
+
+            else:
+                crash.set()
+
+            await handle.join()
+            release.set()
+            assert await sibling.wait_for_result() == 'alive'
+
+        assert len(errors) == 2
+        assert handle.maybe_result is Unresolved
+        box: Value[None]|Error = await handle.wait_for_outcome()
+        assert isinstance(box, Error)
+        assert box.error is handle.maybe_error
+        assert handle.cancelled_caught is cancel
+        assert not sibling.cancel_called
+        if cancel:
+            assert isinstance(box.error, trio.Cancelled)
+            await observe()
+            assert len(set(errors)) == 3
+            err: ObservationError
+            for err in errors:
+                assert err.__cause__ is box.error
+
+        else:
+            with pytest.raises(expected_exception=ValueError):
+                box.unwrap()
+
+            await observe()
+            assert errors == [fault, fault, fault]
+            assert len(set(depths)) == 1
+            assert handle.maybe_error is fault
+
+    _run(main)
+
+
+def test_start_transfers_ownership_at_readiness() -> None:
+    '''
+    Only ``task_status.started()`` transfers ownership of the child.
+
+    - Hold the child on ``ready`` until the starter has blocked.
+      Publishing the handle as readiness would set ``returned`` too
+      early. Report the actual task and check its nursery changes
+      during ``started()``, before the next checkpoint.
+
+    - Cancel the starter's wait on the handle. If the starter still
+      owned the child, both tasks would be cancelled. Setting
+      ``release`` afterwards must let the child return normally.
+
+    '''
+    async def main() -> None:
+        '''
+        Put only the start call and waiter in the local cancel scope.
+
+        '''
+        entered: Event = Event()
+        ready: Event = Event()
+        returned: Event = Event()
+        release: Event = Event()
+
+        async def child(
+            *,
+            task_status: TaskStatus[Task],
+        ) -> str:
+            '''
+            Compare the child task's owner across the handoff.
+
+            '''
+            task: Task = current_task()
+            startup_nursery: Nursery|None = task.parent_nursery
+            entered.set()
+            await ready.wait()
+            task_status.started(value=task)
+            assert task.parent_nursery is not startup_nursery
+            await release.wait()
+            return 'finished'
+
+        async def allow_start() -> None:
+            '''
+            Rule out early return before permitting readiness.
+
+            '''
+            await entered.wait()
+            await wait_all_tasks_blocked()
+            assert not returned.is_set()
+            ready.set()
+
+        tm: TaskMngr
+        controls: Nursery
+        async with (
+            open_taskman() as tm,
+            trio.open_nursery() as controls,
+        ):
+            controls.start_soon(async_fn=allow_start)
+            starter: CancelScope
+            with CancelScope() as starter:
+                handle: object
+                task: object
+                handle, task = await tm.start(
+                    async_fn=child,
+                    name='worker',
+                )
+                returned.set()
+                assert ready.is_set()
+                assert isinstance(handle, TaskHandle)
+                assert isinstance(task, Task)
+                assert task is handle.started_val
+                assert task is handle.lowlevel_task
+                assert task.name == 'worker'
+                starter.cancel()
+                await handle.join()
+
+            assert starter.cancelled_caught
+            release.set()
+            assert isinstance(handle, TaskHandle)
+            assert await handle.wait_for_result() == 'finished'
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='absorb',
+    argvalues=[
+        pytest.param(False, id='child-propagates-cancellation'),
+        pytest.param(True, id='child-absorbs-cancellation'),
+    ],
+)
+def test_cancel_before_started(
+    absorb: bool,
+) -> None:
+    '''
+    Cancelling ``start()`` before readiness must reap the child.
+
+    - The child sets ``entered`` and blocks without calling
+      ``started()``. Cancel only the starter. A child that absorbs
+      cancellation can trick Trio into reporting missing readiness.
+
+    - Whether the child returns or re-raises, the starter must get
+      cancellation, not a handle or ``RuntimeError``. Check cleanup
+      and the retained handle while the destination nursery is still
+      open and uncancelled.
+
+    '''
+    async def main() -> None:
+        '''
+        Cancel startup from outside the starter's own scope.
+
+        '''
+        entered: Event = Event()
+        cleaned: Event = Event()
+        starter: CancelScope = CancelScope()
+
+        async def child(
+            *,
+            task_status: TaskStatus[None],
+        ) -> None:
+            '''
+            Model both graceful and propagating pre-start teardown.
+
+            '''
+            entered.set()
+            try:
+                await trio.sleep_forever()
+            except trio.Cancelled:
+                if not absorb:
+                    raise
+
+            finally:
+                cleaned.set()
+
+        async def cancel_start() -> None:
+            '''
+            Wait until the child has entered its cancellable wait.
+
+            '''
+            await entered.wait()
+            starter.cancel()
+
+        tm: TaskMngr
+        controls: Nursery
+        async with (
+            open_taskman(supervisor=one_cancels_one) as tm,
+            trio.open_nursery() as controls,
+        ):
+            controls.start_soon(async_fn=cancel_start)
+            with starter:
+                await tm.start(async_fn=child)
+                pytest.fail(
+                    reason='start returned without readiness',
+                )
+
+            assert starter.cancelled_caught
+            assert cleaned.is_set()
+            assert not tm.cancel_scope.cancel_called
+            handle: Handle
+            handle, = tm.handles
+            await handle.join()
+            assert handle.started_val is Unresolved
+            assert not handle.cancel_called
+            if absorb:
+                assert handle.maybe_result is None
+
+            else:
+                assert isinstance(handle.maybe_error, trio.Cancelled)
+
+    _run(main)
+
+
+def test_startup_failures_reach_starter() -> None:
+    '''
+    An isolating supervisor must not hide a failed startup.
+
+    - Raise before ``started()``. If the hook consumes that error,
+      Trio reports missing readiness instead. Check the original
+      exception by identity at the call to ``start()``.
+
+    - Return normally without calling ``started()`` in the same
+      nursery. Only this case should raise Trio's protocol error.
+      Both function outcomes must survive the failed handshakes.
+
+    '''
+    fault: LookupError = LookupError('not ready')
+
+    async def fail(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Fail during initialization.
+
+        '''
+        raise fault
+
+    async def forget(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Exit without signalling readiness or raising an error.
+
+        '''
+        return
+
+    async def main() -> None:
+        '''
+        Catch both failures at the starter, not at nursery exit.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            caught: pytest.ExceptionInfo[LookupError]
+            with pytest.raises(
+                expected_exception=LookupError,
+            ) as caught:
+                await tm.start(async_fn=fail)
+
+            assert caught.value is fault
+            with pytest.raises(
+                expected_exception=RuntimeError,
+                match='without calling',
+            ):
+                await tm.start(async_fn=forget)
+
+        failed: Handle
+        returned: Handle
+        failed, returned = tm.handles
+        assert failed.maybe_error is fault
+        assert returned.maybe_result is None
+        assert returned.started_val is Unresolved
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='first',
+    argvalues=[
+        pytest.param('first', id='ordinary-start-value'),
+        pytest.param(Unresolved, id='sentinel-as-start-value'),
+    ],
+)
+def test_second_started_is_a_child_failure(first: object) -> None:
+    '''
+    Trio rejects duplicate readiness after ownership has transferred.
+
+    - Call ``started()`` twice without a checkpoint so the starter
+      cannot run between the calls. A proxy could overwrite the
+      first value or report the second call's error to ``start()``.
+
+    - Require the first value at the starter, even if that value
+      is ``Unresolved`` itself. ``TaskHandle.wait_for_result()``
+      must raise Trio's duplicate call error.
+
+    '''
+    async def child(
+        *,
+        task_status: TaskStatus[object],
+    ) -> None:
+        '''
+        Violate the protocol immediately after the handoff.
+
+        '''
+        task_status.started(value=first)
+        task_status.started(value='second')
+
+    async def main() -> None:
+        '''
+        Observe readiness and failure through separate calls.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            handle: TaskHandle[None] = await tm.start(
+                async_fn=child,
+            )
+            assert handle.started_val is first
+            assert tuple(handle) == (handle, first)
+            caught: pytest.ExceptionInfo[RuntimeError]
+            with pytest.raises(
+                expected_exception=RuntimeError,
+                match='twice',
+            ) as caught:
+                await handle.wait_for_result()
+
+            assert caught.value is handle.maybe_error
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='custom_default',
+    argvalues=[
+        pytest.param(False, id='one-cancels-all-fallback'),
+        pytest.param(True, id='custom-supervisor-fallback'),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames='soon',
+    argvalues=[
+        pytest.param(False, id='start'),
+        pytest.param(True, id='async-start-soon'),
+    ],
+)
+def test_per_call_override_and_fallback(
+    custom_default: bool,
+    soon: bool,
+) -> None:
+    '''
+    A per-call supervisor must override either nursery default.
+
+    - The prototype ignored the override and dropped ``name``.
+      Yield a tagged subclass only for the custom policy, then
+      check both task names and each handle's actual type.
+
+    - Both methods retain the exact handles in yield order, even
+      for immediate returns. Compare the tagged handle by identity
+      and require that only ``start()`` can unpack as a pair.
+
+    '''
+    names: list[str] = []
+
+    class Tagged(TaskHandle[object]):
+        '''
+        Distinguish a custom supervisor's handle by its type.
+
+        '''
+        tag: str = 'custom'
+
+    yielded: list[Tagged] = []
+
+    @acm
+    async def tagged(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Tagged]:
+        '''
+        Inspect the result on the same subclass instance we yielded.
+
+        '''
+        handle: Tagged = Tagged(lowlevel_task=current_task())
+        yielded.append(handle)
+        yield handle
+        assert current_task().parent_nursery is nursery
+        assert handle.maybe_result == 'done'
+
+    async def child(
+        *,
+        task_status: TaskStatus[str] = trio.TASK_STATUS_IGNORED,
+    ) -> str:
+        '''
+        Give readiness and completion distinguishable values.
+
+        '''
+        names.append(current_task().name)
+        task_status.started(value='ready')
+        return 'done'
+
+    async def main() -> None:
+        '''
+        Exercise the same two launches through each nursery method.
+
+        '''
+        supervisor: Supervisor = one_cancels_all
+        override: Supervisor = tagged
+        if custom_default:
+            supervisor = tagged
+            override = one_cancels_one
+
+        tm: TaskMngr
+        async with open_taskman(supervisor) as tm:
+            handle: TaskHandle[str]
+            fallback: TaskHandle[str]
+            if soon:
+                handle = await tm.start_soon(
+                    async_fn=child,
+                    name='managed',
+                    supervisor=override,
+                )
+                fallback = await tm.start_soon(
+                    async_fn=child,
+                    name='next',
+                )
+                assert handle.started_val is Unresolved
+                with pytest.raises(
+                    expected_exception=RuntimeError,
+                    match='TaskMngr.start',
+                ):
+                    tuple(handle)
+
+            else:
+                handle = await tm.start(
+                    async_fn=child,
+                    name='managed',
+                    supervisor=override,
+                )
+                fallback = await tm.start(
+                    async_fn=child,
+                    name='next',
+                )
+                assert tuple(handle) == (handle, 'ready')
+                assert fallback.started_val == 'ready'
+
+            assert isinstance(handle, Tagged) is not custom_default
+            assert isinstance(fallback, Tagged) is custom_default
+            custom: Tagged
+            custom, = yielded
+            if custom_default:
+                assert fallback is custom
+
+            else:
+                assert handle is custom
+
+            assert tm.handles == (handle, fallback)
+            assert await handle.wait_for_result() == 'done'
+            assert await fallback.wait_for_result() == 'done'
+
+        assert names == ['managed', 'next']
+
+    _run(main)
+
+
+def test_parent_shutdown_joins_cancelled_child() -> None:
+    '''
+    Ancestor cancellation must leave a readable, cancelled handle.
+
+    - Cancel the parent after ``_park_until_cancelled`` reports
+      readiness. Shielding the child would stall nursery exit.
+
+    - Losing completion while propagating ``trio.Cancelled`` would
+      strand a later waiter. Check the parent caught cancellation,
+      not the child's private scope, then join outside both scopes.
+
+    - A late ``cancel()`` used to silently claim any cancellation.
+      Require both it and ``wait_for_result()`` to report the same
+      out-of-band cause without changing the private scope's flags.
+
+    '''
+    async def main() -> None:
+        '''
+        Observe child cancellation from outside the cancelled scope.
+
+        '''
+        parent: CancelScope
+        with CancelScope() as parent:
+            tm: TaskMngr
+            async with open_taskman(
+                supervisor=one_cancels_one,
+            ) as tm:
+                handle: TaskHandle[None] = await tm.start(
+                    async_fn=_park_until_cancelled,
+                )
+                parent.cancel()
+                await trio.sleep_forever()
+
+        assert parent.cancelled_caught
+        await handle.join()
+        assert isinstance(handle.maybe_error, trio.Cancelled)
+        cause: trio.Cancelled = handle.maybe_error
+        late: pytest.ExceptionInfo[TaskCancelled]
+        with pytest.raises(expected_exception=TaskCancelled) as late:
+            await handle.cancel()
+
+        assert late.value.__cause__ is cause
+        assert not handle.cancel_called
+        assert not handle.cancelled_caught
+        read: pytest.ExceptionInfo[TaskCancelled]
+        with pytest.raises(expected_exception=TaskCancelled) as read:
+            await handle.wait_for_result()
+
+        assert read.value.__cause__ is cause
+
+    _run(main)
+
+
+class _Fatal(BaseException):
+    '''
+    Model a fatal error without interrupting the pytest process.
+
+    '''
+
+
+@pytest.mark.parametrize(
+    argnames='fault',
+    argvalues=[
+        pytest.param(ValueError('child'), id='default-propagates'),
+        pytest.param(_Fatal(), id='hook-cannot-hide-fatal-error'),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames='soon',
+    argvalues=[
+        pytest.param(False, id='fail-after-user-readiness'),
+        pytest.param(True, id='fail-after-supervisor-setup'),
+    ],
+)
+def test_failure_policy(
+    fault: BaseException,
+    soon: bool,
+) -> None:
+    '''
+    The default propagates errors; no hook may hide fatal ones.
+
+    - Start a sibling first and fail immediately after handoff,
+      before the launcher can resume. Require both launch methods
+      to return. Use the default for ordinary failure but try to
+      consume the fatal one in the hook.
+
+    - Either error must reach the nursery as its only failure and
+      cancel the parked sibling. A catch-all wrapper would instead
+      leave the parent and sibling asleep. Drop both handles and
+      reuse a name to expose overwrites in ``TaskMngr.handles``.
+
+    '''
+    consumed: list[_Fatal] = []
+
+    @acm
+    async def consume(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Handle]:
+        '''
+        Suppress the fatal error after checking its recorded outcome.
+
+        '''
+        handle: Handle = TaskHandle(lowlevel_task=current_task())
+        try:
+            yield handle
+        except _Fatal as exc:
+            assert handle.maybe_error is exc
+            consumed.append(exc)
+
+    async def fail(
+        *,
+        task_status: TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+    ) -> None:
+        '''
+        Fail in the destination nursery before another checkpoint.
+
+        '''
+        task_status.started()
+        raise fault
+
+    async def main() -> None:
+        '''
+        Inspect the nursery failure and both retained outcomes.
+
+        '''
+        returned: bool = False
+        caught: pytest.ExceptionInfo[BaseExceptionGroup]
+        with pytest.raises(
+            expected_exception=BaseExceptionGroup,
+        ) as caught:
+            tm: TaskMngr
+            async with open_taskman() as tm:
+                await tm.start(
+                    async_fn=_park_until_cancelled,
+                    name='worker',
+                )
+                supervisor: Supervisor|None = None
+                if not isinstance(fault, Exception):
+                    supervisor = consume
+
+                if soon:
+                    await tm.start_soon(
+                        async_fn=fail,
+                        name='worker',
+                        supervisor=supervisor,
+                    )
+
+                else:
+                    await tm.start(
+                        async_fn=fail,
+                        name='worker',
+                        supervisor=supervisor,
+                    )
+
+                returned = True
+                await trio.sleep_forever()
+
+        assert returned
+        if isinstance(fault, _Fatal):
+            assert consumed == [fault]
+
+        assert caught.value.exceptions == (fault,)
+        sibling: Handle
+        failed: Handle
+        sibling, failed = tm.handles
+        assert failed.maybe_error is fault
+        await sibling.join()
+        with pytest.raises(expected_exception=TaskCancelled):
+            await sibling.wait_for_result()
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='phase',
+    argvalues=['setup', 'teardown'],
+)
+@pytest.mark.parametrize(
+    argnames='malformed',
+    argvalues=[
+        pytest.param(False, id='supervisor-raises'),
+        pytest.param(True, id='wrong-yield-count'),
+    ],
+)
+def test_supervisor_faults_escape(
+    phase: Literal['setup', 'teardown'],
+    malformed: bool,
+) -> None:
+    '''
+    Supervisor faults are not supervised child failures.
+
+    - Raise or yield the wrong number of times. A setup failure
+      must reach ``start()``; a teardown failure after readiness
+      must reach the nursery. Capturing either as a child outcome
+      would send the error to the wrong observer.
+
+    - Check the generator's ``finally`` marker in all four cases,
+      including an extra yield that leaves the hook suspended.
+
+    '''
+    closed: list[bool] = []
+    fault: ArithmeticError = ArithmeticError('supervisor error')
+
+    @acm
+    async def broken(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Handle]:
+        '''
+        Fail on the selected side of the generator's first yield.
+
+        '''
+        try:
+            if phase == 'setup':
+                if malformed:
+                    return
+
+                raise fault
+
+            task: Task = current_task()
+            handle: Handle = TaskHandle(lowlevel_task=task)
+            yield handle
+            if malformed:
+                yield handle
+
+            raise fault
+
+        finally:
+            closed.append(True)
+
+    async def child(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Hand off normally so only the hook can fail.
+
+        '''
+        task_status.started()
+
+    def check_supervisor_error(exc: BaseException) -> None:
+        '''
+        Distinguish a protocol violation from the hook's own error.
+
+        '''
+        if malformed:
+            assert isinstance(exc, RuntimeError)
+            if phase == 'setup':
+                assert 'yield' in str(exc)
+
+            else:
+                assert 'stop' in str(exc)
+
+        else:
+            assert exc is fault
+
+    async def main() -> None:
+        '''
+        Catch setup faults locally and let teardown faults escape.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=broken) as tm:
+            if phase == 'setup':
+                caught: pytest.ExceptionInfo[Exception]
+                with pytest.raises(
+                    expected_exception=Exception,
+                ) as caught:
+                    await tm.start(async_fn=child)
+
+                check_supervisor_error(exc=caught.value)
+
+            else:
+                await tm.start(async_fn=child)
+
+    if phase == 'setup':
+        _run(main)
+
+    else:
+        caught: pytest.ExceptionInfo[ExceptionGroup]
+        with pytest.raises(
+            expected_exception=ExceptionGroup,
+        ) as caught:
+            _run(main)
+
+        exc: Exception
+        exc, = caught.value.exceptions
+        check_supervisor_error(exc)
+
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    argnames='wrap',
+    argvalues=[
+        pytest.param(False, id='distinct-teardown-fault'),
+        pytest.param(True, id='supervisor-nursery-wraps-startup'),
+    ],
+)
+def test_startup_failure_during_supervisor_exit(wrap: bool) -> None:
+    '''
+    A supervisor must not replace or duplicate a startup failure.
+
+    - Raise in ``finally`` as the child error escapes through
+      ``yield``. Without an outer guard this would replace the
+      startup failure before Trio can deliver it. Require both
+      original objects at the call to ``start()``.
+
+    - Instead wrap ``yield`` in a nursery. Trio groups the same
+      error, so comparing only the outer exception identities used
+      to report it twice. Require just the original nursery group.
+
+    '''
+    startup: ValueError = ValueError('startup')
+    teardown: TypeError = TypeError('teardown')
+
+    @acm
+    async def supervise(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Handle]:
+        '''
+        Wrap the startup error or replace it during teardown.
+
+        '''
+        handle: Handle = TaskHandle(lowlevel_task=current_task())
+        if wrap:
+            async with trio.open_nursery():
+                yield handle
+
+        else:
+            try:
+                yield handle
+            finally:
+                assert handle.maybe_error is startup
+                raise teardown
+
+    async def fail(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Fail before the destination nursery owns this task.
+
+        '''
+        raise startup
+
+    async def main() -> None:
+        '''
+        Verify neither exception is lost during supervisor teardown.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=supervise) as tm:
+            caught: pytest.ExceptionInfo[ExceptionGroup]
+            with pytest.raises(
+                expected_exception=ExceptionGroup,
+            ) as caught:
+                await tm.start(async_fn=fail)
+
+            if wrap:
+                assert caught.value.exceptions == (startup,)
+
+            else:
+                assert caught.value.exceptions == (startup, teardown)
+
+            handle: Handle
+            handle, = tm.handles
+            await handle.join()
+            assert handle.maybe_error is startup
+
+    _run(main)
+
+
+def test_reject_invalid_handle() -> None:
+    '''
+    An invalid hook must fail before publishing or running a child.
+
+    - The old protocol accepted arbitrary objects. Yield a string
+      from an async generator and require a contextual startup
+      error rather than a later missing-attribute failure.
+
+    - Even a supervisor that catches ``RuntimeError`` must not hide
+      the validation fault. Check that it saw the error, ran its
+      finalizer and left ``TaskMngr.handles`` empty.
+
+    '''
+    closed: list[bool] = []
+    suppressed: list[RuntimeError] = []
+
+    @acm
+    async def invalid(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[str]:
+        '''
+        Supply an invalid public handle at the runtime boundary.
+
+        '''
+        try:
+            yield 'not a handle'
+        except RuntimeError as exc:
+            suppressed.append(exc)
+        finally:
+            closed.append(True)
+
+    async def unexpected() -> None:
+        '''
+        Fail if the hook was accepted.
+
+        '''
+        pytest.fail(reason='ran a child without a TaskHandle')
+
+    async def main() -> None:
+        '''
+        Bypass the type check to exercise runtime validation.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman() as tm:
+            caught: pytest.ExceptionInfo[RuntimeError]
+            with pytest.raises(
+                expected_exception=RuntimeError,
+                match='str.*TaskHandle',
+            ) as caught:
+                await tm.start_soon(
+                    async_fn=unexpected,
+                    supervisor=cast(typ=Supervisor, val=invalid),
+                )
+
+            assert suppressed == [caught.value]
+            assert not tm.handles
+            assert closed == [True]
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='fail',
+    argvalues=[
+        pytest.param(False, id='cancel-whole-subtree'),
+        pytest.param(True, id='retain-nested-cleanup-error'),
+    ],
+)
+def test_cancel_nested_nursery(
+    fail: bool,
+) -> None:
+    '''
+    Cancelling one subtree must not cancel the manager's siblings.
+
+    - A nested nursery groups the child's cancellation with its
+      descendant's. Bypassing the private scope with that group
+      cancelled the outer nursery and interrupted ``cancel()``.
+      Wait for the descendant before announcing readiness.
+
+    - The default must absorb a group of cancellations. Under
+      isolation, replace one cancellation with a cleanup failure
+      and require that exact error alone. In both cases require
+      the unrelated sibling to return after ``cancel()`` finishes.
+
+    '''
+    fault: LookupError = LookupError('descendant cleanup')
+
+    async def descendant(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Optionally replace one cancellation with a real failure.
+
+        '''
+        task_status.started()
+        try:
+            await trio.sleep_forever()
+        except trio.Cancelled:
+            if fail:
+                raise fault
+
+            raise
+
+    async def child(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Ensure two tasks receive the same private cancellation.
+
+        '''
+        nursery: Nursery
+        async with trio.open_nursery() as nursery:
+            await nursery.start(async_fn=descendant)
+            task_status.started()
+            await trio.sleep_forever()
+
+    async def main() -> None:
+        '''
+        Observe the subtree and prove its sibling is still live.
+
+        '''
+        release: Event = Event()
+        supervisor: Supervisor|None = None
+        if fail:
+            supervisor = one_cancels_one
+
+        tm: TaskMngr
+        async with open_taskman() as tm:
+            sibling: Handle = await tm.start(
+                async_fn=partial(
+                    _gated,
+                    release=release,
+                    value='alive',
+                ),
+            )
+            handle: TaskHandle[None] = await tm.start(
+                async_fn=child,
+                supervisor=supervisor,
+            )
+            if fail:
+                caught: pytest.ExceptionInfo[ExceptionGroup]
+                with pytest.raises(
+                    expected_exception=ExceptionGroup,
+                ) as caught:
+                    await handle.cancel()
+
+                assert caught.value.exceptions == (fault,)
+                assert handle.maybe_error is caught.value
+
+            else:
+                await handle.cancel()
+                assert isinstance(
+                    handle.maybe_error,
+                    BaseExceptionGroup,
+                )
+                with pytest.raises(expected_exception=TaskCancelled):
+                    await handle.wait_for_result()
+
+            assert handle.cancelled_caught
+            release.set()
+            assert await sibling.wait_for_result() == 'alive'
+
+        # An escaped `Cancelled` can skip the whole nursery body.
+        assert not tm.cancel_scope.cancel_called
+        assert sibling.maybe_result == 'alive'
+
+    _run(main)
+
+
+def test_supervisor_scope_cancellation() -> None:
+    '''
+    A supervisor's cancellation must not escape its own scope.
+
+    - Expire ``move_on_after()`` on entry. The child's first
+      checkpoint delivers ``Cancelled``. Resuming the generator
+      normally used to skip the scope's acknowledgement, while
+      replaying cancellation after exit would cancel siblings.
+
+    - Check outside the nursery since Trio could silently skip the
+      rest of its body. Neither the handle's private scope nor the
+      destination scope should receive a cancellation request.
+
+    '''
+    @acm
+    async def supervise(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Handle]:
+        '''
+        Expire only the work inside this supervisor's scope.
+
+        '''
+        handle: Handle = TaskHandle(lowlevel_task=current_task())
+        scope: CancelScope
+        with trio.move_on_after(seconds=0) as scope:
+            yield handle
+
+        assert scope.cancelled_caught
+        assert isinstance(handle.maybe_error, trio.Cancelled)
+
+    async def main() -> None:
+        '''
+        Require the observing task to return from its join.
+
+        '''
+        joined: bool = False
+        tm: TaskMngr
+        async with open_taskman(supervisor=supervise) as tm:
+            handle: TaskHandle[None] = await tm.start_soon(
+                async_fn=trio.sleep_forever,
+            )
+            await handle.join()
+            joined = True
+
+        assert joined
+        assert not handle.cancel_called
+        assert not handle.cancelled_caught
+        assert not tm.cancel_scope.cancel_called
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='ready',
+    argvalues=[
+        pytest.param(False, id='starter-sees-timeout'),
+        pytest.param(True, id='nursery-sees-timeout'),
+    ],
+)
+def test_supervisor_timeout(ready: bool) -> None:
+    '''
+    A supervisor's ``fail_after()`` must see child cancellation.
+
+    - Sending a completed handle back through ``yield`` used to
+      bypass ``CancelScope.cancelled_caught``. Trio then lost the
+      timeout. A zero deadline expires on entry, but cancellation
+      cannot reach the child until its first checkpoint.
+
+    - Call ``started()`` before that checkpoint only in the ready
+      case. Require ``TooSlowError`` from the destination nursery
+      after handoff and directly from ``start()`` otherwise.
+
+    - The supervisor raises the timeout, not the user function.
+      Check its handle records the original ``Cancelled`` before
+      the deadline scope exits and remains joinable afterwards.
+
+    '''
+    @acm
+    async def supervise(
+        *,
+        nursery: Nursery,
+    ) -> AsyncGenerator[Handle]:
+        '''
+        Require cancellation to pass through the deadline scope.
+
+        '''
+        handle: Handle = TaskHandle(lowlevel_task=current_task())
+        with trio.fail_after(seconds=0):
+            try:
+                yield handle
+            except trio.Cancelled as exc:
+                assert handle.maybe_error is exc
+                raise
+
+    async def child(
+        *,
+        task_status: TaskStatus[None],
+    ) -> None:
+        '''
+        Select who owns the task when cancellation arrives.
+
+        '''
+        if ready:
+            task_status.started()
+
+        await trio.sleep_forever()
+
+    async def main() -> None:
+        '''
+        Distinguish the launch error from the nursery error.
+
+        '''
+        tm: TaskMngr
+        if ready:
+            caught: pytest.ExceptionInfo[ExceptionGroup]
+            with pytest.raises(
+                expected_exception=ExceptionGroup,
+            ) as caught:
+                async with open_taskman(supervisor=supervise) as tm:
+                    await tm.start(async_fn=child)
+
+            exc: Exception
+            exc, = caught.value.exceptions
+            assert isinstance(exc, trio.TooSlowError)
+
+        else:
+            async with open_taskman(supervisor=supervise) as tm:
+                with pytest.raises(
+                    expected_exception=trio.TooSlowError,
+                ):
+                    await tm.start(async_fn=child)
+
+            assert not tm.cancel_scope.cancel_called
+
+        handle: Handle
+        handle, = tm.handles
+        await handle.join()
+        if ready:
+            assert handle.started_val is None
+
+        else:
+            assert handle.started_val is Unresolved
+
+        assert isinstance(handle.maybe_error, trio.Cancelled)
+        assert not handle.cancelled_caught
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='out_of_band',
+    argvalues=[
+        pytest.param(False, id='private-cancellation-acknowledged'),
+        pytest.param(True, id='supervisor-cancelled-first'),
+    ],
+)
+def test_cancel_acknowledgement(out_of_band: bool) -> None:
+    '''
+    A private request alone cannot prove cancellation ownership.
+
+    - Park the child inside a supervisor scope. Optionally cancel
+      that scope just before ``TaskHandle.cancel()`` requests
+      private cancellation. No checkpoint separates the requests,
+      so both are effective before the child can unwind.
+
+    - ``cancel_called`` is true in both cases. Only a cancellation
+      caught by the private scope should make ``cancel()`` silent.
+      Result retrieval must raise ``TaskCancelled`` in either case.
+
+    '''
+    async def main() -> None:
+        '''
+        Make the supervisor's scope visible to the requesting task.
+
+        '''
+        outer: CancelScope = CancelScope()
+
+        @acm
+        async def supervise(
+            *,
+            nursery: Nursery,
+        ) -> AsyncGenerator[Handle]:
+            '''
+            Keep the outer scope active across the child's wait.
+
+            '''
+            with outer:
+                yield TaskHandle(lowlevel_task=current_task())
+
+        tm: TaskMngr
+        async with open_taskman(supervisor=supervise) as tm:
+            handle: TaskHandle[None] = await tm.start(
+                async_fn=_park_until_cancelled,
+            )
+            if out_of_band:
+                outer.cancel()
+                caught: pytest.ExceptionInfo[TaskCancelled]
+                with pytest.raises(
+                    expected_exception=TaskCancelled,
+                ) as caught:
+                    await handle.cancel()
+
+                assert caught.value.__cause__ is handle.maybe_error
+
+            else:
+                await handle.cancel()
+
+            assert handle.cancel_called
+            assert handle.cancelled_caught is not out_of_band
+            assert outer.cancelled_caught is out_of_band
+            with pytest.raises(expected_exception=TaskCancelled):
+                await handle.wait_for_result()
+
+        assert not tm.cancel_scope.cancel_called
+
+    _run(main)
+
+
+def test_async_supervisor_lifetime() -> None:
+    '''
+    Both launch and cancellation must respect async hook boundaries.
+
+    - Delay the first yield on ``setup``. A premature return from
+      ``start_soon()`` would set ``launched`` while the hook is
+      still waiting. Check after draining all runnable tasks.
+
+    - Delay hook exit on ``finish`` after private cancellation.
+      The hook must see the child's cancellation but remain able
+      to await cleanup. Publishing completion before hook exit
+      would let ``cancel()`` set ``joined`` too soon.
+
+    '''
+    async def main() -> None:
+        '''
+        Hold setup and teardown open from a separate control task.
+
+        '''
+        entering: Event = Event()
+        setup: Event = Event()
+        launched: Event = Event()
+        leaving: Event = Event()
+        finish: Event = Event()
+        joined: Event = Event()
+
+        @acm
+        async def supervise(
+            *,
+            nursery: Nursery,
+        ) -> AsyncGenerator[Handle]:
+            '''
+            Await both gates in the child, outside its private scope.
+
+            '''
+            task: Task = current_task()
+            entering.set()
+            await setup.wait()
+            handle: Handle = TaskHandle(lowlevel_task=task)
+            yield handle
+            assert handle.lowlevel_task is current_task()
+            assert task.parent_nursery is nursery
+            assert handle.cancelled_caught
+            assert isinstance(handle.maybe_error, trio.Cancelled)
+            leaving.set()
+            await finish.wait()
+
+        async def release() -> None:
+            '''
+            Require both callers to block until their gate opens.
+
+            '''
+            await entering.wait()
+            await wait_all_tasks_blocked()
+            assert not launched.is_set()
+            setup.set()
+            await leaving.wait()
+            await wait_all_tasks_blocked()
+            assert not joined.is_set()
+            finish.set()
+
+        tm: TaskMngr
+        controls: Nursery
+        async with (
+            open_taskman(supervisor=supervise) as tm,
+            trio.open_nursery() as controls,
+        ):
+            controls.start_soon(async_fn=release)
+            handle: TaskHandle[None] = await tm.start_soon(
+                async_fn=trio.sleep_forever,
+            )
+            launched.set()
+            await handle.cancel()
+            joined.set()
+            assert finish.is_set()
+            assert handle.cancel_called
+            assert handle.cancelled_caught
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='fault',
+    argvalues=[
+        pytest.param(None, id='child-returns-during-cancel'),
+        pytest.param(LookupError('cleanup'), id='cleanup-fails'),
+        pytest.param(
+            TaskCancelled('another task'),
+            id='unrelated-task-cancelled',
+        ),
+    ],
+)
+def test_cancel_observes_cleanup(
+    fault: LookupError|TaskCancelled|None,
+) -> None:
+    '''
+    A cancellation request is not proof the child was cancelled.
+
+    - Catch cancellation inside the child, before the private
+      scope can absorb it. Return a value or raise a new failure.
+
+    - Check the failure by identity. A raised ``TaskCancelled``
+      models observing another task's cancellation. Suppressing
+      that exception by type would lose an unrelated failure.
+
+    '''
+    async def child() -> str:
+        '''
+        Replace cancellation with a real return or cleanup error.
+
+        '''
+        try:
+            await trio.sleep_forever()
+        except trio.Cancelled:
+            if fault is not None:
+                raise fault
+
+            return 'recovered'
+
+    async def main() -> None:
+        '''
+        Check the blocking operation and the retained outcome.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            handle: TaskHandle[str] = await tm.start_soon(
+                async_fn=child,
+            )
+            if fault is not None:
+                caught: pytest.ExceptionInfo[
+                    LookupError|TaskCancelled
+                ]
+                with pytest.raises(
+                    expected_exception=type(fault),
+                ) as caught:
+                    await handle.cancel()
+
+                assert caught.value is fault
+                assert handle.maybe_error is fault
+
+            else:
+                await handle.cancel()
+                assert handle.maybe_result == 'recovered'
+
+            assert handle.cancel_called
+            assert not handle.cancelled_caught
+
+    _run(main)

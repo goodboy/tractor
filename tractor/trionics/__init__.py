@@ -44,3 +44,13 @@ from ._subproc import (
 from ._tn import (
     maybe_open_nursery as maybe_open_nursery,
 )
+from ._supervisor import (
+    Supervisor as Supervisor,
+    TaskCancelled as TaskCancelled,
+    TaskHandle as TaskHandle,
+    TaskMngr as TaskMngr,
+    Unresolved as Unresolved,
+    one_cancels_all as one_cancels_all,
+    one_cancels_one as one_cancels_one,
+    open_taskman as open_taskman,
+)

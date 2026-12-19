@@ -15,117 +15,664 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 '''
-Erlang-style (ish) "one-cancels-one" nursery, what we just call
-a "task manager".
+Supervise individual tasks inside a ``trio.Nursery``.
+
+- ``TaskMngr.start()`` waits for the child's own readiness signal.
+  ``TaskMngr.start_soon()`` waits only for supervisor setup.
+
+- Both return a ``TaskHandle``. The default supervisor lets Trio
+  cancel siblings on failure. ``one_cancels_one`` isolates ordinary
+  failures after startup without changing how tasks are observed.
 
 '''
 from __future__ import annotations
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterator,
+)
 from contextlib import (
+    AbstractAsyncContextManager,
     asynccontextmanager as acm,
     # contextmanager as cm,
 )
 from functools import partial
+from types import TracebackType
 from typing import (
-    Generator,
-    Any,
+    Never,
+    Protocol,
+    cast,
 )
 
+import msgspec
 from outcome import (
-    Outcome,
+    Error,
+    Value,
     acapture,
 )
-from msgspec import Struct
 import trio
 from trio import (
-    TaskStatus,
     CancelScope,
     Nursery,
+    TaskStatus,
 )
 from trio.lowlevel import (
     Task,
+    current_task,
 )
-from tractor.log import get_logger
+from typing_extensions import Sentinel
 
-log = get_logger(__name__)
+from tractor.log import (
+    StackLevelAdapter,
+    get_logger,
+)
+from ._beg import _non_cancel_failure
+from ._taskc import start_or_cancel
+
+log: StackLevelAdapter = get_logger()
+
+# https://github.com/goodboy/tractor/issues/489
+# `typing_extensions` 4.14.1 provides `Sentinel`; 4.16 aliases it
+# to PEP 661's `sentinel`, whose name is positional-only.
+Unresolved = Sentinel('Unresolved')
 
 
-class TaskOutcome(Struct):
+class TaskCancelled(Exception):
     '''
-    The outcome of a scheduled ``trio`` task which includes an interface
-    for synchronizing to the completion of the task's runtime and access
-    to the eventual boxed result/value or raised exception.
+    The observed task was cancelled, not the observing task.
+
+    '''
+
+
+class TaskHandle[R](
+    msgspec.Struct,
+    eq=False,
+):
+    '''
+    Observe or cancel one child, independently of its siblings.
+
+    - Inspect ``maybe_outcome``, ``maybe_result`` and ``maybe_error``
+      without blocking or raising. ``Unresolved`` means that the
+      requested information isn't available, not a returned ``None``.
+
+    - The supervisor can inspect the child's outcome during teardown.
+      ``join()`` also waits for that teardown. Cancelling a waiter
+      doesn't cancel the child or interfere with other readers.
+
+    - ``TaskMngr.start()`` sets ``started_val`` before returning the
+      handle. Unpack that handle as ``handle, started_val`` or keep
+      it intact. ``start_soon()`` has no user readiness value.
 
     '''
     lowlevel_task: Task
-    _exited = trio.Event()  # as per `trio.Runner.task_exited()`
-    _outcome: Outcome | None = None  # as per `outcome.Outcome`
-    _result: Any | None = None  # the eventual maybe-returned-value
+    started_val: object = Unresolved
+    # Trio accepts any readiness payload, even `Unresolved` itself.
+    _started: bool = False
+
+    # A shared scope would cancel siblings. A shared event would
+    # wake their waiters before they have an outcome to read.
+    _scope: CancelScope = msgspec.field(default_factory=CancelScope)
+    _exited: trio.Event = msgspec.field(default_factory=trio.Event)
+    _outcome: Value[R]|Error|Sentinel = Unresolved
+    _traceback: TracebackType|None = None
+
+    def __iter__(self) -> Iterator[object]:
+        '''
+        Unpack the handle and its readiness value, including None.
+
+        '''
+        if not self._started:
+            name: str = self.lowlevel_task.name
+            raise RuntimeError(
+                f'No `.started()` value to unpack for {name!r}. '
+                f'Did you mean to use `TaskMngr.start()`?'
+            )
+
+        yield self
+        yield self.started_val
 
     @property
-    def result(self) -> Any:
+    def has_outcome(self) -> bool:
         '''
-        Either Any or None depending on whether the Outcome has compeleted.
+        Has the user function returned or raised?
 
         '''
-        if self._outcome is None:
-            raise RuntimeError(
-                f'Task {self.lowlevel_task.name} is not complete.\n'
-                'First wait on `await TaskOutcome.wait_for_result()`!'
-            )
-        return self._result
+        return self._outcome is not Unresolved
 
-    def _set_outcome(
-        self,
-        outcome: Outcome,
-    ):
+    @property
+    def maybe_outcome(self) -> Value[R]|Error|Sentinel:
         '''
-        Set the ``Outcome`` for this task.
-
-        This method should only ever be called by the task's supervising
-        nursery implemenation.
+        Inspect the original box without consuming it.
 
         '''
-        self._outcome = outcome
-        self._result = outcome.unwrap()
-        self._exited.set()
+        return self._outcome
 
-    async def wait_for_result(self) -> Any:
+    @property
+    def maybe_result(self) -> R|Sentinel:
         '''
-        Unwind the underlying task's ``Outcome`` by async waiting for
-        the task to first complete and then unwrap it's result-value.
+        Return the payload on success, otherwise ``Unresolved``.
 
         '''
-        if self._exited.is_set():
-            return self._result
+        if isinstance(self._outcome, Value):
+            return self._outcome.value
+
+        return Unresolved
+
+    @property
+    def maybe_error(self) -> BaseException|Sentinel:
+        '''
+        Return the raised exception, otherwise ``Unresolved``.
+
+        '''
+        if isinstance(self._outcome, Error):
+            return self._outcome.error
+
+        return Unresolved
+
+    @property
+    def cancel_called(self) -> bool:
+        '''
+        Was cancellation requested on this child's private scope?
+
+        '''
+        return self._scope.cancel_called
+
+    @property
+    def cancelled_caught(self) -> bool:
+        '''
+        Did the private scope itself absorb cancellation on exit?
+
+        '''
+        return self._scope.cancelled_caught
+
+    def cancel_nowait(self) -> None:
+        '''
+        Request individual cancellation while the child is running.
+
+        '''
+        if not self.has_outcome:
+            self._scope.cancel()
+
+    async def cancel(self) -> None:
+        '''
+        Request cancellation, join and propagate cleanup failures.
+
+        - Return silently on normal completion or cancellation
+          absorbed by this handle's private scope.
+
+        - Raise ``TaskCancelled`` for out-of-band cancellation.
+          The caller's own cancellation still interrupts the wait.
+
+        '''
+        self.cancel_nowait()
+        out: Value[R]|Error = await self.wait_for_outcome()
+        if isinstance(out, Error):
+            exc: BaseException = out.error
+            # A scope can catch cancellation in a mixed group while
+            # a real cleanup failure escapes. Report failures first.
+            self._raise_failure(exc)
+            if not self.cancelled_caught:
+                self._raise_cancelled(exc)
+
+    async def join(self) -> None:
+        '''
+        Wait for supervisor exit without reporting the child error.
+
+        '''
+        if current_task() is self.lowlevel_task:
+            name: str = self.lowlevel_task.name
+            raise RuntimeError(f'Task {name!r} cannot join itself')
 
         await self._exited.wait()
 
-        out = self._outcome
-        if out is None:
-            raise ValueError(f'{out} is not an outcome!?')
+    async def wait_for_outcome(self) -> Value[R]|Error:
+        '''
+        Join and inspect the original, single-use ``outcome`` box.
 
-        return self.result
+        Use ``TaskHandle.wait_for_result()`` for repeatable reads,
+        even after someone has unwrapped the box.
+
+        '''
+        await self.join()
+        out: Value[R]|Error|Sentinel = self._outcome
+        assert isinstance(out, (Value, Error))
+        return out
+
+    # ?TODO, do we need a synchronous `TaskHandle.unwrap()` when
+    # supervisors can already inspect `TaskHandle.maybe_outcome`?
+    # How would we avoid replaying the child's `trio.Cancelled`?
+
+    def _raise_failure(self, exc: BaseException) -> None:
+        '''
+        Raise failures but never replay another task's cancellation.
+
+        '''
+        failure: BaseException|None = _non_cancel_failure(exc)
+        if failure is not None:
+            # Raising the same object appends frames. Start from the
+            # child's traceback, never the previous reader's stack.
+            raise failure.with_traceback(self._traceback)
+
+    def _raise_cancelled(self, exc: BaseException) -> Never:
+        '''
+        Report the child's cancellation without cancelling a reader.
+
+        '''
+        name: str = self.lowlevel_task.name
+        raise TaskCancelled(
+            f'Task {name!r} was cancelled: {exc}'
+        ) from exc
+
+    async def wait_for_result(self) -> R:
+        '''
+        Join and return the value or re-raise the child failure.
+
+        Translate child cancellation to ``TaskCancelled``. Trio can
+        otherwise absorb a replayed ``Cancelled`` in an unrelated
+        nursery after cancelling that nursery's siblings.
+
+        '''
+        # `outcome.Value` and `outcome.Error` are both `@final`.
+        # Don't patch `Outcome._set_unwrapped()`; it also protects
+        # `send()` and `asend()` in Trio itself. Read the public
+        # payload here even if someone already consumed the box.
+        out: Value[R]|Error = await self.wait_for_outcome()
+        if isinstance(out, Value):
+            return out.value
+
+        exc: BaseException = out.error
+        self._raise_failure(exc)
+        self._raise_cancelled(exc)
 
 
-class TaskManagerNursery(Struct):
-    _tn: Nursery
-    _scopes: dict[
-        Task,
-        tuple[CancelScope, Outcome]
-    ] = {}
+type _Handle = TaskHandle[object]
 
-    task_manager: Generator[Any, Outcome, None] | None = None
 
-    async def start_soon(
+class Supervisor(Protocol):
+    '''
+    Open an async context manager around one child in its own task.
+
+    - Use ``@asynccontextmanager`` to yield a fresh ``TaskHandle``
+      or subclass for the current task. Keep a reference to it:
+      ``TaskMngr`` records the outcome before the context exits.
+
+    - Catch ordinary exceptions at ``yield`` to isolate failures
+      after startup. Let them escape to cancel siblings. A hook
+      cannot suppress startup errors, fatal exceptions or effective
+      ancestor cancellation.
+
+    - Cancellation caught by the child's private scope resumes
+      ``yield`` normally. Enclosing scopes see cancellation unwind
+      through ``yield``, so ``trio.fail_after()`` works here.
+
+    - Setup and teardown can both await under ancestor cancellation
+      rules. Inspect the handle in ``finally`` rather than joining
+      your own task. Other tasks wait for the supervisor to exit.
+
+    '''
+    def __call__(
         self,
-        async_fn,
-        *args,
+        *,
+        nursery: Nursery,
+    ) -> AbstractAsyncContextManager[_Handle]:
+        '''
+        Build the hook for a child of the destination ``nursery``.
 
-        name=None,
-        task_manager: Generator[Any, Outcome, None] | None = None
+        '''
+        ...
 
-    ) -> tuple[CancelScope, Task]:
 
+# ?TODO, does `trio` not already have an internal type for this?
+# In Trio 0.29 and 0.35, `trio.TaskStatus` and its `_TaskStatus`
+# implementation describe the `task_status=` object, not the child
+# callable that accepts it.
+#
+# `trio.Nursery.start()` takes `Callable[..., Awaitable[object]]`.
+# `_Startable` preserves `*Args` and distinguishes the readiness
+# value `S` passed to `started()` from the child's return value `R`.
+# `trio/_core/_run.py` cites this typing limitation:
+# https://github.com/python/mypy/pull/17512
+class _Startable[S, R, *Args](Protocol):
+    '''
+    A child accepting Trio's readiness channel and positional args.
+
+    '''
+    def __call__(
+        self,
+        *args: *Args,
+        task_status: TaskStatus[S],
+    ) -> Awaitable[R]:
+        '''
+        Report readiness through Trio's ``task_status``.
+
+        '''
+        ...
+
+
+@acm
+async def one_cancels_all(
+    *,
+    nursery: Nursery,
+) -> AsyncGenerator[_Handle]:
+    '''
+    Let Trio propagate ordinary child failures and cancel siblings.
+
+    '''
+    # Cancelling `nursery.cancel_scope` alone loses the failure.
+    yield TaskHandle(lowlevel_task=current_task())
+
+
+@acm
+async def add_task_handle_and_crash_handling(
+    nursery: Nursery,
+    debug_mode: bool = False,
+) -> AsyncGenerator[_Handle]:
+    '''
+    Isolate ordinary runtime failures, optionally entering ``pdbp``.
+
+    '''
+    task: Task = current_task()
+    name: str = task.name
+    log.info(msg=f'Spawning task: {name}')
+
+    # A custom supervisor can attach its own state by yielding a
+    # `TaskHandle` subclass, not a separate wrapper around it.
+    try:
+        yield TaskHandle(lowlevel_task=task)
+    except Exception:
+        if debug_mode:
+            import pdbp
+            log.exception(msg=f'{name} crashed!')
+            pdbp.xpm()
+
+    finally:
+        log.info(
+            msg=(
+                f'Task exited\n'
+                f')>\n'
+                f' |_{task}\n'
+                # ^^TODO? use sclang formatter?
+                # -[ ] .devx.pformat.nest_from_op()` yo!
+            ),
+        )
+
+
+one_cancels_one = add_task_handle_and_crash_handling
+
+
+def _validate_handle(
+    candidate: object,
+    task: Task,
+) -> _Handle:
+    '''
+    Reject invalid handles before registering or signalling them.
+
+    '''
+    name: str = task.name
+    if not isinstance(candidate, TaskHandle):
+        kind: str = type(candidate).__qualname__
+        raise RuntimeError(
+            f'Task supervisor for {name!r} yielded {kind!r}, '
+            f'expected a `TaskHandle`'
+        )
+
+    if (
+        candidate.lowlevel_task is not task
+        or
+        candidate.has_outcome
+    ):
+        raise RuntimeError(
+            f'Expected a fresh `TaskHandle` for task {name!r}'
+        )
+
+    return candidate
+
+
+async def _capture_child[S, *Args](
+    *,
+    handle: _Handle,
+    async_fn: _Startable[S, object, *Args],
+    args: tuple[*Args],
+    task_status: TaskStatus[S],
+) -> None:
+    '''
+    Record the outcome before unwinding the child's private scope.
+
+    - Let ``TaskHandle._scope`` absorb its own cancellation before
+      the supervisor resumes, including nested nursery cancellations.
+
+    - Raise everything else through the supervisor's ``yield``.
+      Resuming normally would bypass the cancellation check in a
+      supervisor's ``trio.fail_after()``.
+
+    '''
+    try:
+        with handle._scope:
+            out: Value[object]|Error = await acapture(
+                async_fn,
+                *args,
+                task_status=task_status,
+            )
+            handle._outcome = out
+            if isinstance(out, Error):
+                handle._traceback = out.error.__traceback__
+                raise out.error
+
+    except BaseException as remaining:
+        if remaining is not handle.maybe_error:
+            # The scope stripped private cancellation from a mixed
+            # group. Supervise the actual remaining cleanup failure.
+            handle._outcome = Error(error=remaining)
+            handle._traceback = remaining.__traceback__
+
+        raise
+
+
+class TaskMngr(
+    msgspec.Struct,
+    eq=False,
+):
+    '''
+    Run supervised tasks and retain their handles for inspection.
+
+    - A per-call ``supervisor`` overrides ``TaskMngr.supervisor``.
+      Pass ``None`` to inherit the default.
+
+    - ``TaskMngr.handles`` retains every valid handle, even if
+      the user function fails during startup. A supervisor that
+      fails before yielding contributes no handle.
+
+    '''
+    _tn: Nursery
+    supervisor: Supervisor = one_cancels_all
+    _handles: list[_Handle] = msgspec.field(default_factory=list)
+
+    @property
+    def handles(self) -> tuple[_Handle, ...]:
+        '''
+        Snapshot handles in supervisor yield order, including those
+        still awaiting an outcome.
+
+        '''
+        return tuple(self._handles)
+
+    @property
+    def cancel_scope(self) -> CancelScope:
+        '''
+        The underlying nursery's shared cancellation scope.
+
+        '''
+        return self._tn.cancel_scope
+
+    async def _start_managed[S, R, *Args](
+        self,
+        *,
+        async_fn: _Startable[S, R, *Args],
+        args: tuple[*Args],
+        name: object,
+        supervisor: Supervisor|None,
+    ) -> tuple[TaskHandle[R], S]:
+        '''
+        Run the supervisor and user function in one Trio task.
+
+        - Bind the handle before the child can signal readiness.
+          Only Trio's own ``task_status`` transfers ownership.
+
+        - Only ``async_fn`` runs under ``outcome.acapture()``. Hook
+          faults reach the starter before handoff and the destination
+          nursery afterwards.
+
+        '''
+        nursery: Nursery = self._tn
+        if supervisor is None:
+            supervisor = self.supervisor
+
+        handle: _Handle|None = None
+
+        async def run_child(
+            *,
+            task_status: TaskStatus[S],
+        ) -> None:
+            '''
+            Publish the outcome to the hook before waking waiters.
+
+            - The supervisor wraps the private scope. It can isolate
+              ordinary failures only after Trio transfers ownership.
+
+            - Remember mandatory errors until the supervisor exits.
+              Even if it suppresses or replaces one, the starter or
+              destination nursery must still see it.
+
+            '''
+            nonlocal handle
+            task: Task = current_task()
+            required: BaseException|None = None
+            try:
+                candidate: _Handle
+                async with supervisor(nursery=nursery) as candidate:
+                    try:
+                        handle = _validate_handle(candidate, task)
+                        self._handles.append(handle)
+                        await _capture_child(
+                            handle=handle,
+                            async_fn=async_fn,
+                            args=args,
+                            task_status=task_status,
+                        )
+                    except BaseException as exc:
+                        # `started()` changes `parent_nursery` before
+                        # the starter resumes. Only ordinary failures
+                        # after this transfer are policy decisions.
+                        if (
+                            task.parent_nursery is not nursery
+                            or
+                            not isinstance(exc, Exception)
+                        ):
+                            required = exc
+
+                        raise
+
+            except BaseException as fault:
+                if required is None:
+                    raise
+
+                if fault is not required:
+                    # A supervisor's own nursery can wrap the child
+                    # error. Don't report that same error twice.
+                    if (
+                        isinstance(fault, BaseExceptionGroup)
+                        and
+                        fault.subgroup(lambda exc: exc is required)
+                    ):
+                        raise
+
+                    child: BaseException|None = _non_cancel_failure(
+                        exc=required,
+                    )
+                    if child is None:
+                        raise
+
+                    raise BaseExceptionGroup(
+                        'Child and task supervisor both failed',
+                        [child, fault],
+                    ) from None
+
+            finally:
+                if handle is not None:
+                    handle._exited.set()
+
+            if required is not None:
+                failure: BaseException|None = _non_cancel_failure(
+                    exc=required,
+                )
+                if failure is not None:
+                    raise failure
+
+                # Never replay a supervisor's expired cancellation
+                # into an unrelated nursery. Recheck only ancestors
+                # still effective after the supervisor has exited.
+                await trio.lowlevel.checkpoint_if_cancelled()
+
+        # Name the user task, not `run_child`, in Trio's task tree.
+        if name is None:
+            name = async_fn
+
+        value: S = await start_or_cancel(
+            nursery=nursery,
+            async_fn=run_child,
+            name=name,
+        )
+        assert handle is not None
+        # The hook constructs a handle before it knows `R`. Only
+        # `run_child()` supplies its result, from this `async_fn`.
+        return cast(typ=TaskHandle[R], val=handle), value
+
+    async def start[S, R, *Args](
+        self,
+        async_fn: _Startable[S, R, *Args],
+        *args: *Args,
+        name: object = None,
+        supervisor: Supervisor|None = None,
+    ) -> TaskHandle[R]:
+        '''
+        Wait for readiness as in ``trio.Nursery.start()``.
+
+        - Until readiness the starter owns cancellation and receives
+          startup exceptions. Returning without readiness is a
+          protocol error, not an implicit ``started(None)``.
+
+        - Return the unpackable handle. The starter records the
+          readiness value, so a fast child's hook may finish before
+          ``TaskHandle.started_val`` becomes available.
+
+        '''
+        handle: TaskHandle[R]
+        value: S
+        handle, value = await self._start_managed(
+            async_fn=async_fn,
+            args=args,
+            name=name,
+            supervisor=supervisor,
+        )
+        handle.started_val = value
+        handle._started = True
+        return handle
+
+    async def start_soon[R, *Args](
+        self,
+        async_fn: Callable[[*Args], Awaitable[R]],
+        *args: *Args,
+        name: object = None,
+        supervisor: Supervisor|None = None,
+    ) -> TaskHandle[R]:
+        '''
+        Wait for supervisor setup, not user-function readiness.
+
+        The child may finish before the starter resumes. Its handle
+        still retains the outcome and can be joined repeatedly.
+
+        '''
         # NOTE: internals of a nursery don't let you know what
         # the most recently spawned task is by order.. so we'd
         # have to either change that or do set ops.
@@ -133,209 +680,87 @@ class TaskManagerNursery(Struct):
         # new_tasks = n._children - pre_start_Tasks
         # assert len(new_tasks) == 1
         # task = new_tasks.pop()
+        async def run_soon(
+            *,
+            task_status: TaskStatus[None],
+        ) -> R:
+            '''
+            Release the starter once the hook has yielded a handle.
 
-        tn: Nursery = self._tn
+            '''
+            task_status.started()
+            return await async_fn(*args)
 
-        sm = self.task_manager
-        # we do default behavior of a scope-per-nursery
-        # if the user did not provide a task manager.
-        if sm is None:
-            return tn.start_soon(async_fn, *args, name=None)
+        if name is None:
+            name = async_fn
 
-        # new_task: Task|None = None
-        to_return: tuple[Any] | None = None
-
-        # NOTE: what do we enforce as a signature for the
-        # `@task_scope_manager` here?
-        mngr = sm(nursery=tn)
-
-        async def _start_wrapped_in_scope(
-            task_status: TaskStatus[
-                tuple[CancelScope, Task]
-            ] = trio.TASK_STATUS_IGNORED,
-
-        ) -> None:
-
-            # TODO: this was working before?! and, do we need something
-            # like it to implement `.start()`?
-            # nonlocal to_return
-
-            # execute up to the first yield
-            try:
-                to_return: tuple[Any] = next(mngr)
-            except StopIteration:
-                raise RuntimeError("task manager didn't yield") from None
-
-            # TODO: how do we support `.start()` style?
-            # - relay through whatever the
-            #   started task passes back via `.started()` ?
-            #   seems like that won't work with also returning
-            #   a "task handle"?
-            # - we were previously binding-out this `to_return` to
-            #   the parent's lexical scope, why isn't that working
-            #   now?
-            task_status.started(to_return)
-
-            # invoke underlying func now that cs is entered.
-            outcome = await acapture(async_fn, *args)
-
-            # execute from the 1st yield to return and expect
-            # generator-mngr `@task_scope_manager` thinger to
-            # terminate!
-            try:
-                mngr.send(outcome)
-
-
-                # I would presume it's better to have a handle to
-                # the `Outcome` entirely? This method sends *into*
-                # the mngr this `Outcome.value`; seems like kinda
-                # weird semantics for our purposes?
-                # outcome.send(mngr)
-
-            except StopIteration:
-                return
-            else:
-                raise RuntimeError(f"{mngr} didn't stop!")
-
-        to_return = await tn.start(_start_wrapped_in_scope)
-        assert to_return is not None
-
-        # TODO: use the fancy type-check-time type signature stuff from
-        # mypy i guess..to like, relay the type of whatever the
-        # generator yielded through? betcha that'll be un-grokable XD
-        return to_return
-
-
-# TODO: define a decorator to runtime type check that this a generator
-# with a single yield that also delivers a value (of some std type) from
-# the yield expression?
-# @trio.task_manager
-def add_task_handle_and_crash_handling(
-    nursery: Nursery,
-
-    debug_mode: bool = False,
-
-) -> Generator[
-    Any,
-    Outcome,
-    None,
-]:
-    '''
-    A customizable, user defined "task scope manager".
-
-    With this specially crafted single-yield generator function you can
-    add more granular controls around every task spawned by `trio` B)
-
-    '''
-    # if you need it you can ask trio for the task obj
-    task: Task = trio.lowlevel.current_task()
-    log.info(f'Spawning task: {task.name}')
-
-    # User defined "task handle" for more granular supervision
-    # of each spawned task as needed for their particular usage.
-    task_outcome = TaskOutcome(task)
-
-    # NOTE: if wanted the user could wrap the output task handle however
-    # they want!
-    # class TaskHandle(Struct):
-    #     task: Task
-    #     cs: CancelScope
-    #     outcome: TaskOutcome
-
-    # this yields back when the task is terminated, cancelled or returns.
-    try:
-        with CancelScope() as cs:
-
-            # the yielded value(s) here are what are returned to the
-            # nursery's `.start_soon()` caller B)
-            lowlevel_outcome: Outcome = yield (task_outcome, cs)
-            task_outcome._set_outcome(lowlevel_outcome)
-
-    # Adds "crash handling" from `pdbp` by entering
-    # a REPL on std errors.
-    except Exception as err:
-        if debug_mode:
-            log.exception(
-                f'{task.name} crashed, entering debugger!'
-            )
-            import pdbp
-            pdbp.xpm()
-
-        raise err
-
-    finally:
-        log.info(
-            f'Task exitted\n'
-            f')>\n'
-            f' |_{task}\n'
-            # ^^TODO? use sclang formatter?
-            # -[ ] .devx.pformat.nest_from_op()` yo!
+        handle: TaskHandle[R]
+        handle, _ = await self._start_managed(
+            async_fn=run_soon,
+            args=(),
+            name=name,
+            supervisor=supervisor,
         )
+        return handle
 
 
 @acm
 async def open_taskman(
-    task_manager: Generator[Any, Outcome, None] | None = None,
+    supervisor: Supervisor = one_cancels_all,
+    *,
+    strict_exception_groups: bool|None = None,
+) -> AsyncGenerator[TaskMngr]:
+    '''
+    Open a task manager and join its children on normal scope exit.
 
-    **lowlevel_nursery_kwargs,
-):
-    async with trio.open_nursery(**lowlevel_nursery_kwargs) as nurse:
-        yield TaskManagerNursery(
-            nurse,
-            task_manager=task_manager,
+    - By default ``one_cancels_all`` preserves Trio's fail-fast
+      behavior while retaining every supervised child's outcome.
+
+    - Pass ``one_cancels_one`` for failure isolation or supply a
+      custom ``Supervisor`` factory.
+
+    '''
+    tn: Nursery
+    async with trio.open_nursery(
+        strict_exception_groups=strict_exception_groups,
+    ) as tn:
+        yield TaskMngr(
+            _tn=tn,
+            supervisor=supervisor,
         )
 
 
-async def sleep_then_return_val(val: str):
-    await trio.sleep(0.2)
-    return val
-
-
-async def ensure_cancelled():
-    try:
-        await trio.sleep_forever()
-
-    except trio.Cancelled:
-        task = trio.lowlevel.current_task()
-        log.cancel(f'heyyo ONLY {task.name} was cancelled as expected B)')
-        assert 0
-
-    except BaseException:
-        raise RuntimeError("woa woa woa this ain't right!")
-
-
 if __name__ == '__main__':
-
     from tractor.log import get_console_log
     get_console_log(level='info')
 
-    async def main():
+    async def ensure_cancelled() -> None:
+        '''
+        Turn individual cancellation into a debuggable failure.
+
+        '''
+        try:
+            await trio.sleep_forever()
+        except trio.Cancelled:
+            raise AssertionError('Only this task should crash')
+
+    async def main() -> None:
+        '''
+        Enter post-mortem debugging in the cancelled child.
+
+        '''
+        tm: TaskMngr
         async with open_taskman(
-            task_manager=partial(
+            supervisor=partial(
                 add_task_handle_and_crash_handling,
                 debug_mode=True,
             ),
         ) as tm:
-            for _ in range(3):
-                outcome, _ = await tm.start_soon(trio.sleep_forever)
-
-            # extra task we want to engage in debugger post mortem.
-            err_outcome, cs = await tm.start_soon(ensure_cancelled)
-
-            val: str = 'yoyoyo'
-            val_outcome, _ = await tm.start_soon(
-                sleep_then_return_val,
-                val,
+            # Extra task we want to engage in debugger post mortem.
+            handle: TaskHandle[None] = await tm.start_soon(
+                async_fn=ensure_cancelled,
             )
-            res = await val_outcome.wait_for_result()
-            assert res == val
-            log.info(f'{res} -> GOT EXPECTED TASK VALUE')
+            handle.cancel_nowait()
+            await handle.join()
 
-            await trio.sleep(0.6)
-            log.cancel(
-                f'Cancelling and waiting on {err_outcome.lowlevel_task} '
-                'to CRASH..'
-            )
-            cs.cancel()
-
-    trio.run(main)
+    trio.run(async_fn=main)
