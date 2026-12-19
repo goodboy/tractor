@@ -382,6 +382,10 @@ async def add_task_handle_and_crash_handling(
       actor, ``tractor.pause`` stops here and ``tractor.post_mortem``
       inspects the child's traceback.
 
+    - For automatic debugger selection, pass the preset
+      ``tractor.devx.debug_on_task_error`` as the ``supervisor``
+      to ``open_taskman()`` instead.
+
     '''
     task: Task = current_task()
     name: str = task.name

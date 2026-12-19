@@ -49,6 +49,7 @@ from types import (
 )
 
 from msgspec import Struct
+import pdbp
 import trio
 from tractor._exceptions import (
     NoRuntime,
@@ -60,7 +61,9 @@ from tractor.runtime._state import (
 )
 from tractor.log import get_logger
 from tractor.trionics import (
+    Supervisor,
     is_multi_cancelled,
+    one_cancels_one,
 )
 from ._trace import (
     _pause,
@@ -289,6 +292,38 @@ async def _maybe_enter_pm(
 
     else:
         return False
+
+
+async def _task_post_mortem() -> None:
+    '''
+    Select a post-mortem debugger in the failing task's handler.
+
+    - Without an actor, enter ``pdbp.xpm()`` synchronously.
+
+    - In an actor, let ``_maybe_enter_pm()`` check debug mode.
+      Never fall back to ``pdbp``: it bypasses the root TTY lock.
+
+    '''
+    err: BaseException|None = sys.exception()
+    assert err is not None, 'Missing supervised task exception'
+    if current_actor(err_on_no_runtime=False) is None:
+        pdbp.xpm()
+        return
+
+    await _maybe_enter_pm(
+        err=err,
+        api_frame=inspect.currentframe(),
+    )
+
+
+#: Isolate ordinary task failures after startup. Use ``pdbp.xpm()``
+#: in plain Trio and ``tractor.post_mortem()`` in debug actors.
+debug_on_task_error: Supervisor = partial(
+    one_cancels_one,
+    # Enable the hook without changing the actor's debug mode.
+    debug_mode=True,
+    repl_fn=_task_post_mortem,
+)
 
 
 # TODO: better naming and what additionals?

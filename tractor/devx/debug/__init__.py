@@ -44,6 +44,7 @@ from ._trace import (
 )
 from ._post_mortem import (
     BoxedMaybeException as BoxedMaybeException,
+    debug_on_task_error as debug_on_task_error,
     maybe_open_crash_handler as maybe_open_crash_handler,
     open_crash_handler as open_crash_handler,
     post_mortem as post_mortem,
