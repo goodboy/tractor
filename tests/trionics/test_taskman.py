@@ -6,6 +6,7 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Iterable,
 )
 from contextlib import asynccontextmanager as acm
 from functools import partial
@@ -33,6 +34,7 @@ from trio.lowlevel import (
     current_task,
 )
 from trio.testing import wait_all_tasks_blocked
+from typing_extensions import Sentinel
 
 from tractor.trionics import (
     Supervisor,
@@ -48,6 +50,7 @@ from tractor.trionics import (
 
 type Handle = TaskHandle[object]
 type ObservationError = TaskCancelled|ValueError
+type StartValue = str|None|Sentinel
 
 # Only a deadlock backstop. Events, not deadlines, order the tasks.
 _DEADLOCK_TIMEOUT_SECS: float = 5
@@ -140,7 +143,8 @@ def test_independent_waiters(
             open_taskman() as tm,
             trio.open_nursery() as readers,
         ):
-            a: Handle = await tm.start(
+            a: Handle
+            a, _ = await tm.start(
                 async_fn=partial(
                     _gated,
                     release=first,
@@ -148,13 +152,15 @@ def test_independent_waiters(
                 ),
             )
             # Exercise positional forwarding through `start()` too.
-            b: Handle = await tm.start(
+            b: Handle
+            ready: None
+            b, ready = await tm.start(
                 _gated,
                 release,
                 value,
             )
-            assert b.started_val is None
-            assert tuple(b) == (b, None)
+            assert ready is None
+            assert b.start_value is ready
 
             async def read_b() -> None:
                 '''
@@ -256,16 +262,16 @@ def test_failed_child_notifies_every_reader(
             open_taskman(supervisor=one_cancels_one) as tm,
             trio.open_nursery() as readers,
         ):
-            sibling: Handle = await tm.start(
+            sibling: Handle
+            sibling, _ = await tm.start(
                 async_fn=partial(
                     _gated,
                     release=release,
                     value='alive',
                 ),
             )
-            handle: TaskHandle[None] = await tm.start(
-                async_fn=child,
-            )
+            handle: TaskHandle[None]
+            handle, _ = await tm.start(async_fn=child)
 
             async def observe() -> None:
                 '''
@@ -390,17 +396,15 @@ def test_start_transfers_ownership_at_readiness() -> None:
             controls.start_soon(async_fn=allow_start)
             starter: CancelScope
             with CancelScope() as starter:
-                handle: object
-                task: object
+                handle: TaskHandle[str]
+                task: Task
                 handle, task = await tm.start(
                     async_fn=child,
                     name='worker',
                 )
                 returned.set()
                 assert ready.is_set()
-                assert isinstance(handle, TaskHandle)
-                assert isinstance(task, Task)
-                assert task is handle.started_val
+                assert task is handle.start_value
                 assert task is handle.lowlevel_task
                 assert task.name == 'worker'
                 starter.cancel()
@@ -408,7 +412,6 @@ def test_start_transfers_ownership_at_readiness() -> None:
 
             assert starter.cancelled_caught
             release.set()
-            assert isinstance(handle, TaskHandle)
             assert await handle.wait_for_result() == 'finished'
 
     _run(main)
@@ -491,7 +494,7 @@ def test_cancel_before_started(
             handle: Handle
             handle, = tm.handles
             await handle.join()
-            assert handle.started_val is Unresolved
+            assert handle.start_value is Unresolved
             assert not handle.cancel_called
             if absorb:
                 assert handle.maybe_result is None
@@ -562,7 +565,7 @@ def test_startup_failures_reach_starter() -> None:
         failed, returned = tm.handles
         assert failed.maybe_error is fault
         assert returned.maybe_result is None
-        assert returned.started_val is Unresolved
+        assert returned.start_value is Unresolved
 
     _run(main)
 
@@ -571,10 +574,13 @@ def test_startup_failures_reach_starter() -> None:
     argnames='first',
     argvalues=[
         pytest.param('first', id='ordinary-start-value'),
+        pytest.param(None, id='explicit-none-as-start-value'),
         pytest.param(Unresolved, id='sentinel-as-start-value'),
     ],
 )
-def test_second_started_is_a_child_failure(first: object) -> None:
+def test_second_started_is_a_child_failure(
+    first: StartValue,
+) -> None:
     '''
     Trio rejects duplicate readiness after ownership has transferred.
 
@@ -582,14 +588,15 @@ def test_second_started_is_a_child_failure(first: object) -> None:
       cannot run between the calls. A proxy could overwrite the
       first value or report the second call's error to ``start()``.
 
-    - Require the first value at the starter, even if that value
-      is ``Unresolved`` itself. ``TaskHandle.wait_for_result()``
+    - An iterable handle erased both element types. Require a real
+      tuple with the original handle and first value, even for
+      ``None`` or ``Unresolved``. ``TaskHandle.wait_for_result()``
       must raise Trio's duplicate call error.
 
     '''
     async def child(
         *,
-        task_status: TaskStatus[object],
+        task_status: TaskStatus[StartValue],
     ) -> None:
         '''
         Violate the protocol immediately after the handoff.
@@ -605,11 +612,18 @@ def test_second_started_is_a_child_failure(first: object) -> None:
         '''
         tm: TaskMngr
         async with open_taskman(supervisor=one_cancels_one) as tm:
-            handle: TaskHandle[None] = await tm.start(
-                async_fn=child,
-            )
-            assert handle.started_val is first
-            assert tuple(handle) == (handle, first)
+            pair: tuple[
+                TaskHandle[None],
+                StartValue,
+            ] = await tm.start(async_fn=child)
+            assert isinstance(pair, tuple)
+            handle: TaskHandle[None]
+            start_value: StartValue
+            handle, start_value = pair
+            assert handle is tm.handles[0]
+            assert not isinstance(handle, Iterable)
+            assert start_value is first
+            assert handle.start_value is first
             caught: pytest.ExceptionInfo[RuntimeError]
             with pytest.raises(
                 expected_exception=RuntimeError,
@@ -649,7 +663,7 @@ def test_per_call_override_and_fallback(
 
     - Both methods retain the exact handles in yield order, even
       for immediate returns. Compare the tagged handle by identity
-      and require that only ``start()`` can unpack as a pair.
+      and require that only ``start()`` returns a pair.
 
     '''
     names: list[str] = []
@@ -715,25 +729,26 @@ def test_per_call_override_and_fallback(
                     async_fn=child,
                     name='next',
                 )
-                assert handle.started_val is Unresolved
-                with pytest.raises(
-                    expected_exception=RuntimeError,
-                    match='TaskMngr.start',
-                ):
-                    tuple(handle)
+                assert isinstance(handle, TaskHandle)
+                assert not isinstance(handle, Iterable)
+                assert handle.start_value is Unresolved
+                assert fallback.start_value is Unresolved
 
             else:
-                handle = await tm.start(
+                ready: str
+                handle, ready = await tm.start(
                     async_fn=child,
                     name='managed',
                     supervisor=override,
                 )
-                fallback = await tm.start(
+                fallback_ready: str
+                fallback, fallback_ready = await tm.start(
                     async_fn=child,
                     name='next',
                 )
-                assert tuple(handle) == (handle, 'ready')
-                assert fallback.started_val == 'ready'
+                assert ready == fallback_ready == 'ready'
+                assert handle.start_value is ready
+                assert fallback.start_value is fallback_ready
 
             assert isinstance(handle, Tagged) is not custom_default
             assert isinstance(fallback, Tagged) is custom_default
@@ -966,7 +981,8 @@ def test_parent_shutdown_joins_cancelled_child() -> None:
             async with open_taskman(
                 supervisor=one_cancels_one,
             ) as tm:
-                handle: TaskHandle[None] = await tm.start(
+                handle: TaskHandle[None]
+                handle, _ = await tm.start(
                     async_fn=_park_until_cancelled,
                 )
                 parent.cancel()
@@ -1446,14 +1462,16 @@ def test_cancel_nested_nursery(
 
         tm: TaskMngr
         async with open_taskman() as tm:
-            sibling: Handle = await tm.start(
+            sibling: Handle
+            sibling, _ = await tm.start(
                 async_fn=partial(
                     _gated,
                     release=release,
                     value='alive',
                 ),
             )
-            handle: TaskHandle[None] = await tm.start(
+            handle: TaskHandle[None]
+            handle, _ = await tm.start(
                 async_fn=child,
                 supervisor=supervisor,
             )
@@ -1626,10 +1644,10 @@ def test_supervisor_timeout(ready: bool) -> None:
         handle, = tm.handles
         await handle.join()
         if ready:
-            assert handle.started_val is None
+            assert handle.start_value is None
 
         else:
-            assert handle.started_val is Unresolved
+            assert handle.start_value is Unresolved
 
         assert isinstance(handle.maybe_error, trio.Cancelled)
         assert not handle.cancelled_caught
@@ -1679,7 +1697,8 @@ def test_cancel_acknowledgement(out_of_band: bool) -> None:
 
         tm: TaskMngr
         async with open_taskman(supervisor=supervise) as tm:
-            handle: TaskHandle[None] = await tm.start(
+            handle: TaskHandle[None]
+            handle, _ = await tm.start(
                 async_fn=_park_until_cancelled,
             )
             if out_of_band:

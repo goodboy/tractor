@@ -17,12 +17,13 @@
 '''
 Supervise individual tasks inside a ``trio.Nursery``.
 
-- ``TaskMngr.start()`` waits for the child's own readiness signal.
-  ``TaskMngr.start_soon()`` waits only for supervisor setup.
+- ``TaskMngr.start()`` waits for the child's own readiness signal
+  and returns ``(handle, start_value)``. ``TaskMngr.start_soon()``
+  waits only for supervisor setup and returns the handle alone.
 
-- Both return a ``TaskHandle``. The default supervisor lets Trio
-  cancel siblings on failure. ``one_cancels_one`` isolates ordinary
-  failures after startup without changing how tasks are observed.
+- The default supervisor lets Trio cancel siblings on failure.
+  ``one_cancels_one`` isolates ordinary failures after startup
+  without changing how tasks are observed.
 
 '''
 from __future__ import annotations
@@ -30,7 +31,6 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
-    Iterator,
 )
 from contextlib import (
     AbstractAsyncContextManager,
@@ -101,15 +101,14 @@ class TaskHandle[R](
       ``join()`` also waits for that teardown. Cancelling a waiter
       doesn't cancel the child or interfere with other readers.
 
-    - ``TaskMngr.start()`` sets ``started_val`` before returning the
-      handle. Unpack that handle as ``handle, started_val`` or keep
-      it intact. ``start_soon()`` has no user readiness value.
+    - ``TaskMngr.start()`` stores the readiness value in
+      ``TaskHandle.start_value`` before returning it alongside the
+      handle. ``start_soon()`` leaves this field ``Unresolved``.
 
     '''
     lowlevel_task: Task
-    started_val: object = Unresolved
     # Trio accepts any readiness payload, even `Unresolved` itself.
-    _started: bool = False
+    start_value: object = Unresolved
 
     # A shared scope would cancel siblings. A shared event would
     # wake their waiters before they have an outcome to read.
@@ -117,21 +116,6 @@ class TaskHandle[R](
     _exited: trio.Event = msgspec.field(default_factory=trio.Event)
     _outcome: Value[R]|Error|Sentinel = Unresolved
     _traceback: TracebackType|None = None
-
-    def __iter__(self) -> Iterator[object]:
-        '''
-        Unpack the handle and its readiness value, including None.
-
-        '''
-        if not self._started:
-            name: str = self.lowlevel_task.name
-            raise RuntimeError(
-                f'No `.started()` value to unpack for {name!r}. '
-                f'Did you mean to use `TaskMngr.start()`?'
-            )
-
-        yield self
-        yield self.started_val
 
     @property
     def has_outcome(self) -> bool:
@@ -652,7 +636,7 @@ class TaskMngr(
         *args: *Args,
         name: object = None,
         supervisor: Supervisor|None = None,
-    ) -> TaskHandle[R]:
+    ) -> tuple[TaskHandle[R], S]:
         '''
         Wait for readiness as in ``trio.Nursery.start()``.
 
@@ -660,22 +644,23 @@ class TaskMngr(
           startup exceptions. Returning without readiness is a
           protocol error, not an implicit ``started(None)``.
 
-        - Return the unpackable handle. The starter records the
-          readiness value, so a fast child's hook may finish before
-          ``TaskHandle.started_val`` becomes available.
+        - Return ``(handle, start_value)``, including ``None`` for
+          ``started(None)``. Unpack ``handle, _`` to ignore it.
+
+        - The starter records ``TaskHandle.start_value``, so a fast
+          child's hook may finish before this field is available.
 
         '''
         handle: TaskHandle[R]
-        value: S
-        handle, value = await self._start_managed(
+        start_value: S
+        handle, start_value = await self._start_managed(
             async_fn=async_fn,
             args=args,
             name=name,
             supervisor=supervisor,
         )
-        handle.started_val = value
-        handle._started = True
-        return handle
+        handle.start_value = start_value
+        return handle, start_value
 
     async def start_soon[R, *Args](
         self,

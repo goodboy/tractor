@@ -50,10 +50,11 @@ async def main() -> None:
     '''
     tm: TaskMngr
     async with open_taskman() as tm:
-        # Unpacking yields the handle and the `started()` payload.
+        # `start()` returns the handle and the `started()` payload.
         handle: TaskHandle[int]
         send: trio.MemorySendChannel[int]
         handle, send = await tm.start(async_fn=tally)
+        assert handle.start_value is send
         async with send:
             await send.send(value=19)
             update: TaskHandle[None] = await tm.start_soon(
