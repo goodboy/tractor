@@ -831,6 +831,114 @@ def test_crash_repl(
     _run(main)
 
 
+@pytest.mark.parametrize(
+    argnames='cancel',
+    argvalues=[
+        pytest.param(False, id='server-returns'),
+        pytest.param(True, id='server-cancels-nursery'),
+    ],
+)
+def test_oco_waits_for_sibling_on_exit(cancel: bool) -> None:
+    '''
+    Isolating a failure must not cancel or abandon a live sibling.
+
+    - The shutdown example queues both commands before leaving the
+      block. Withhold ``stop`` here to distinguish waiting for the
+      server from exiting as soon as it answers ``ping``.
+
+    - Set ``ping`` after joining the failed reporter. No checkpoint
+      precedes scope exit, so ``pong`` proves the server ran during
+      teardown. Drain runnable tasks before checking ``exited`` to
+      rule out a caller that simply hasn't resumed yet.
+
+    - Only then allow the server to return its count or cancel the
+      nursery. Neither exit should re-raise the reporter's error;
+      require that exact exception from ``wait_for_result()``.
+
+    '''
+    async def main() -> None:
+        '''
+        Keep the controller outside the manager's cancel scope.
+
+        '''
+        fault: ConnectionError = ConnectionError('reporter offline')
+        ping: Event = Event()
+        pong: Event = Event()
+        stop: Event = Event()
+        exited: Event = Event()
+
+        async def serve() -> int:
+            '''
+            Answer one request and wait for permission to stop.
+
+            '''
+            await ping.wait()
+            pong.set()
+            await stop.wait()
+            if cancel:
+                tm.cancel_scope.cancel()
+                await trio.lowlevel.checkpoint()
+
+            return 1
+
+        async def report() -> None:
+            '''
+            Fail before the server receives its request.
+
+            '''
+            raise fault
+
+        async def allow_stop() -> None:
+            '''
+            Require a reply and a blocked caller before shutdown.
+
+            '''
+            await wait_all_tasks_blocked()
+            assert pong.is_set()
+            assert not exited.is_set()
+            assert not server.has_outcome
+            assert not tm.cancel_scope.cancel_called
+            stop.set()
+
+        controls: Nursery
+        async with trio.open_nursery() as controls:
+            tm: TaskMngr
+            async with open_taskman(
+                supervisor=one_cancels_one,
+            ) as tm:
+                server: TaskHandle[int] = await tm.start_soon(
+                    async_fn=serve,
+                )
+                reporter: TaskHandle[None] = await tm.start_soon(
+                    async_fn=report,
+                )
+                await reporter.join()
+                assert reporter.maybe_error is fault
+                controls.start_soon(async_fn=allow_stop)
+                ping.set()
+                assert not pong.is_set()
+
+            exited.set()
+
+        assert tm.cancel_scope.cancel_called is cancel
+        if cancel:
+            assert isinstance(server.maybe_error, trio.Cancelled)
+            assert not server.cancelled_caught
+
+        else:
+            assert await server.wait_for_result() == 1
+
+        caught: pytest.ExceptionInfo[ConnectionError]
+        with pytest.raises(
+            expected_exception=ConnectionError,
+        ) as caught:
+            await reporter.wait_for_result()
+
+        assert caught.value is fault
+
+    _run(main)
+
+
 def test_parent_shutdown_joins_cancelled_child() -> None:
     '''
     Ancestor cancellation must leave a readable, cancelled handle.
