@@ -41,6 +41,8 @@ dependencies = [
   # disable strict egs or port to handling them internally!
   "trio>0.27",
   "tricycle>=0.4.1,<0.5",
+  # `trionics` uses `typing_extensions.Sentinel` at import time.
+  "typing-extensions>=4.14.1",
   "wrapt>=1.16.0,<2",
   "colorlog>=6.8.2,<7",
   # built-in multi-actor `pdb` REPL
@@ -71,8 +73,6 @@ dev = [
 devx = [
   # `tractor.devx` tooling
   "stackscope>=0.2.2,<0.3",
-  # ^ requires this?
-  "typing-extensions>=4.14.1",
   # {include-group = 'sync_pause'},  # XXX, no 3.14 yet!
 ]
 sync_pause = [
