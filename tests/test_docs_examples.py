@@ -10,6 +10,7 @@ import sys
 import subprocess
 import platform
 import shutil
+from pathlib import Path
 from typing import Callable
 from unittest.mock import Mock
 
@@ -282,6 +283,8 @@ def run_example_in_subproc(
     [
         (p[0], f)
         for p in os.walk(examples_dir())
+        # Skip the Trio reproducers, not examples/trionics/.
+        if not Path(p[0]).is_relative_to(examples_dir() / 'trio')
         for f in p[2]
 
         if (
@@ -293,7 +296,6 @@ def run_example_in_subproc(
             and 'integration' not in p[0]
             and 'advanced_faults' not in p[0]
             and 'multihost' not in p[0]
-            and 'trio' not in p[0]
         )
     ],
     ids=lambda t: t[1],
