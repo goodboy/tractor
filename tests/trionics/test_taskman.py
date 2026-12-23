@@ -145,11 +145,9 @@ def test_independent_waiters(
         ):
             a: Handle
             a, _ = await tm.start(
-                async_fn=partial(
-                    _gated,
-                    release=first,
-                    value='A',
-                ),
+                async_fn=_gated,
+                release=first,
+                value='A',
             )
             # Exercise positional forwarding through `start()` too.
             b: Handle
@@ -770,6 +768,349 @@ def test_per_call_override_and_fallback(
 
 
 @pytest.mark.parametrize(
+    argnames='soon',
+    argvalues=[
+        pytest.param(False, id='start'),
+        pytest.param(True, id='start-soon'),
+    ],
+)
+def test_child_keywords(soon: bool) -> None:
+    '''
+    Forward child keywords without stealing task configuration.
+
+    - The child accepts a keyword-only ``self`` and has defaults
+      for both launcher options. Omitting those options must leave
+      its defaults intact. Let Trio name the underlying function.
+
+    - Bind the colliding names explicitly with ``partial()``.
+      They still appear in its signature, but now the caller can
+      select the task name and policy independently of the child.
+
+    - Verify both the readiness value and the result. Inject Trio's
+      status only for ``start()``, never for ``start_soon()``.
+
+    '''
+    async def worker(
+        *,
+        self: str,
+        name: str = 'default',
+        supervisor: str = 'local',
+        task_status: TaskStatus[str] = trio.TASK_STATUS_IGNORED,
+    ) -> str:
+        '''
+        Keep user data distinct from the Trio task's own name.
+
+        '''
+        assert (task_status is trio.TASK_STATUS_IGNORED) is soon
+        task_status.started(value=self)
+        return f'{self}:{name}:{supervisor}'
+
+    async def main() -> None:
+        '''
+        Compare omitted options with explicit launcher overrides.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman() as tm:
+            first: TaskHandle[str]
+            second: TaskHandle[str]
+            if soon:
+                first = await tm.start_soon(
+                    async_fn=worker,
+                    self='first',
+                )
+                second = await tm.start_soon(
+                    async_fn=partial(
+                        worker,
+                        name='child',
+                        supervisor='remote',
+                    ),
+                    self='second',
+                    name='task',
+                    supervisor=one_cancels_one,
+                )
+                assert second.start_value is Unresolved
+
+            else:
+                ready: str
+                first, ready = await tm.start(
+                    async_fn=worker,
+                    self='first',
+                )
+                assert ready == 'first'
+                second, ready = await tm.start(
+                    async_fn=partial(
+                        worker,
+                        name='child',
+                        supervisor='remote',
+                    ),
+                    self='second',
+                    name='task',
+                    supervisor=one_cancels_one,
+                )
+                assert ready == 'second'
+                assert second.start_value is ready
+
+            assert first.lowlevel_task.name.endswith('worker')
+            assert second.lowlevel_task.name == 'task'
+            assert await first.wait_for_result() == (
+                'first:default:local'
+            )
+            assert await second.wait_for_result() == (
+                'second:child:remote'
+            )
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='method',
+    argvalues=['start', 'start_soon'],
+)
+def test_bad_launch_arguments(
+    method: Literal['start', 'start_soon'],
+) -> None:
+    '''
+    A malformed call belongs to the launcher, even under OCO.
+
+    - Signalling readiness before binding ``start_soon()``'s
+      arguments hid a typo on a failed handle. Require both methods
+      to reject the same mistakes before registering any child.
+
+    - An optional child parameter can silently lose its value to a
+      launcher option. Reject even an explicit ``None`` and explain
+      how to disambiguate the call with ``partial()``. Binding an
+      unrelated keyword doesn't resolve the collision.
+
+    - Even an opaque callable must fail before handoff. A
+      ``TypeError`` raised by the worker after readiness is a real
+      task failure. It must still be isolated on its handle.
+
+    '''
+    fault: TypeError = TypeError('inside worker')
+
+    async def worker(
+        *,
+        port: int,
+        name: str = 'child',
+        supervisor: str = 'worker policy',
+        task_status: TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+    ) -> None:
+        '''
+        Raise only once the caller has handed off ownership.
+
+        '''
+        task_status.started()
+        raise fault
+
+    async def wrapper(
+        *,
+        async_fn: Callable[..., Awaitable[None]],
+        task_status: TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+    ) -> None:
+        '''
+        Require a separate callable as child data.
+
+        '''
+        task_status.started()
+        await async_fn()
+
+    async def main() -> None:
+        '''
+        Reject mismatches and then prove the same manager works.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            launch: Callable[..., Awaitable[object]] = getattr(
+                tm,
+                method,
+            )
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=rf'{method}.*worker.*prt',
+            ):
+                await launch(async_fn=worker, prt=1)
+
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=rf'{method}.*worker.*port',
+            ):
+                await launch(async_fn=worker)
+
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'worker.*name=.*partial',
+            ):
+                await launch(async_fn=worker, port=1, name='task')
+
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'worker.*supervisor=.*partial',
+            ):
+                await launch(
+                    async_fn=partial(worker, port=1),
+                    supervisor=None,
+                )
+
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'wrapper.*async_fn=.*partial',
+            ):
+                await launch(async_fn=wrapper)
+
+            # Simulate a callable with no usable Python signature.
+            setattr(wrapper, '__signature__', object())
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'wrapper.*cannot inspect.*wrap',
+            ):
+                await launch(async_fn=wrapper)
+
+            before: tuple[Handle, ...] = tm.handles
+            assert not before
+            await launch(async_fn=worker, port=1)
+            handle: Handle
+            handle, = tm.handles
+            await handle.join()
+            assert handle.maybe_error is fault
+            assert not tm.cancel_scope.cancel_called
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
+    argnames='method',
+    argvalues=['start', 'start_soon'],
+)
+def test_partial_positional_binding(
+    method: Literal['start', 'start_soon'],
+) -> None:
+    '''
+    A partial's positional bindings must survive signature checks.
+
+    - ``inspect.signature(partial(worker, ...))`` hides ``port``.
+      Its remaining ``**kwargs`` then appears to accept a duplicate
+      child keyword. OCO can isolate the resulting ``TypeError``
+      after ``start_soon()`` hands off the child.
+
+    - Bind both ``name`` and ``port`` positionally. A launcher name
+      is now unambiguous but passing ``port`` again must fail.
+      Check that no handle is registered for the invalid call.
+
+    '''
+    async def worker(
+        name: str,
+        port: int,
+        *,
+        task_status: TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+        **kwargs: object,
+    ) -> tuple[str, int]:
+        '''
+        Accept extra keywords without losing the bound child name.
+
+        '''
+        task_status.started()
+        return name, port
+
+    async def main() -> None:
+        '''
+        Compare a duplicate child binding with a task name.
+
+        '''
+        name: str = 'child'
+        port: int = 1
+        bound: partial = partial(worker, name, port)
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            launch: Callable[..., Awaitable[object]] = getattr(
+                tm,
+                method,
+            )
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=rf'{method}.*worker.*multiple.*port',
+            ):
+                await launch(async_fn=bound, port=2)
+
+            before: tuple[Handle, ...] = tm.handles
+            assert not before
+            await launch(async_fn=bound, name='task')
+            await launch(worker, name, port=port, name='another')
+            first: Handle
+            second: Handle
+            first, second = tm.handles
+            assert first.lowlevel_task.name == 'task'
+            assert second.lowlevel_task.name == 'another'
+            assert await first.wait_for_result() == (name, port)
+            assert await second.wait_for_result() == (name, port)
+
+    _run(main)
+
+
+def test_reserved_task_status() -> None:
+    '''
+    Only ``start()`` owns the child's ``task_status`` keyword.
+
+    - An injected status can silently override a partial's keyword.
+      Reject both pre-bound and direct attempts before startup.
+
+    - For ``start_soon()``, the adapter owns the handshake. Its
+      status must not replace a user keyword, even for a child
+      declaring only ``**kwargs``. Keep launcher options out too.
+
+    '''
+    async def collect(**kwargs: str) -> dict[str, str]:
+        '''
+        Return exactly the child keywords the launcher supplied.
+
+        '''
+        return kwargs
+
+    async def main() -> None:
+        '''
+        Contrast both launchers using the same reserved spelling.
+
+        '''
+        tm: TaskMngr
+        async with open_taskman(supervisor=one_cancels_one) as tm:
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'start.*task_status',
+            ):
+                await tm.start(
+                    async_fn=_park_until_cancelled,
+                    task_status=trio.TASK_STATUS_IGNORED,
+                )
+
+            with pytest.raises(
+                expected_exception=TypeError,
+                match=r'start.*task_status',
+            ):
+                await tm.start(
+                    async_fn=partial(
+                        _park_until_cancelled,
+                        task_status=trio.TASK_STATUS_IGNORED,
+                    ),
+                )
+
+            assert not tm.handles
+            handle: TaskHandle[dict[str, str]] = await tm.start_soon(
+                async_fn=collect,
+                name='task',
+                supervisor=one_cancels_all,
+                task_status='user data',
+                self='also user data',
+            )
+            assert await handle.wait_for_result() == {
+                'task_status': 'user data',
+                'self': 'also user data',
+            }
+
+    _run(main)
+
+
+@pytest.mark.parametrize(
     argnames='mode',
     argvalues=['disabled', 'sync', 'async'],
 )
@@ -1383,7 +1724,7 @@ def test_reject_invalid_handle() -> None:
             ) as caught:
                 await tm.start_soon(
                     async_fn=unexpected,
-                    supervisor=cast(typ=Supervisor, val=invalid),
+                    supervisor=cast(Supervisor, invalid),
                 )
 
             assert suppressed == [caught.value]

@@ -37,9 +37,12 @@ from contextlib import (
     asynccontextmanager as acm,
     # contextmanager as cm,
 )
-from functools import partial
+import functools
+import inspect
 from types import TracebackType
 from typing import (
+    Any,
+    Literal,
     Never,
     Protocol,
     cast,
@@ -79,6 +82,16 @@ log: StackLevelAdapter = get_logger()
 Unresolved = Sentinel('Unresolved')
 
 
+class _Omitted:
+    '''
+    Distinguish an omitted launcher option from explicit ``None``.
+
+    '''
+
+
+_OMITTED = _Omitted()
+
+
 class TaskCancelled(Exception):
     '''
     The observed task was cancelled, not the observing task.
@@ -86,7 +99,7 @@ class TaskCancelled(Exception):
     '''
 
 
-class TaskHandle[R](
+class TaskHandle[Result](
     msgspec.Struct,
     eq=False,
 ):
@@ -114,7 +127,7 @@ class TaskHandle[R](
     # wake their waiters before they have an outcome to read.
     _scope: CancelScope = msgspec.field(default_factory=CancelScope)
     _exited: trio.Event = msgspec.field(default_factory=trio.Event)
-    _outcome: Value[R]|Error|Sentinel = Unresolved
+    _outcome: Value[Result]|Error|Sentinel = Unresolved
     _traceback: TracebackType|None = None
 
     @property
@@ -126,7 +139,7 @@ class TaskHandle[R](
         return self._outcome is not Unresolved
 
     @property
-    def maybe_outcome(self) -> Value[R]|Error|Sentinel:
+    def maybe_outcome(self) -> Value[Result]|Error|Sentinel:
         '''
         Inspect the original box without consuming it.
 
@@ -134,7 +147,7 @@ class TaskHandle[R](
         return self._outcome
 
     @property
-    def maybe_result(self) -> R|Sentinel:
+    def maybe_result(self) -> Result|Sentinel:
         '''
         Return the payload on success, otherwise ``Unresolved``.
 
@@ -191,7 +204,7 @@ class TaskHandle[R](
 
         '''
         self.cancel_nowait()
-        out: Value[R]|Error = await self.wait_for_outcome()
+        out: Value[Result]|Error = await self.wait_for_outcome()
         if isinstance(out, Error):
             exc: BaseException = out.error
             # A scope can catch cancellation in a mixed group while
@@ -211,7 +224,7 @@ class TaskHandle[R](
 
         await self._exited.wait()
 
-    async def wait_for_outcome(self) -> Value[R]|Error:
+    async def wait_for_outcome(self) -> Value[Result]|Error:
         '''
         Join and inspect the original, single-use ``outcome`` box.
 
@@ -220,7 +233,7 @@ class TaskHandle[R](
 
         '''
         await self.join()
-        out: Value[R]|Error|Sentinel = self._outcome
+        out: Value[Result]|Error|Sentinel = self._outcome
         assert isinstance(out, (Value, Error))
         return out
 
@@ -249,7 +262,7 @@ class TaskHandle[R](
             f'Task {name!r} was cancelled: {exc}'
         ) from exc
 
-    async def wait_for_result(self) -> R:
+    async def wait_for_result(self) -> Result:
         '''
         Join and return the value or re-raise the child failure.
 
@@ -262,7 +275,7 @@ class TaskHandle[R](
         # Don't patch `Outcome._set_unwrapped()`; it also protects
         # `send()` and `asend()` in Trio itself. Read the public
         # payload here even if someone already consumed the box.
-        out: Value[R]|Error = await self.wait_for_outcome()
+        out: Value[Result]|Error = await self.wait_for_outcome()
         if isinstance(out, Value):
             return out.value
 
@@ -314,25 +327,63 @@ class Supervisor(Protocol):
 # callable that accepts it.
 #
 # `trio.Nursery.start()` takes `Callable[..., Awaitable[object]]`.
-# `_Startable` preserves `*Args` and distinguishes the readiness
-# value `S` passed to `started()` from the child's return value `R`.
-# `trio/_core/_run.py` cites this typing limitation:
+# For positional forwarding with `TypeVarTuple`,
+# `trio/_core/_run.py` cites this separate inference issue:
 # https://github.com/python/mypy/pull/17512
-class _Startable[S, R, *Args](Protocol):
+class TaskFnWithArgs[StartValue, Result](Protocol):
     '''
-    A child accepting Trio's readiness channel and positional args.
+    A task function accepting Trio's status and caller arguments.
+
+    - ``task_status.started()`` publishes a ``StartValue``. Awaiting
+      the child yields its ``Result``.
+
+    - A ``ParamSpec`` can't insert ``task_status`` between
+      ``Params.args`` and ``Params.kwargs``. The two ``Any``
+      annotations leave the other parameters up to the child.
+      ``_prepare_call()`` checks their names and arity at launch.
 
     '''
     def __call__(
         self,
-        *args: *Args,
-        task_status: TaskStatus[S],
-    ) -> Awaitable[R]:
+        /,
+        *args: Any,
+        task_status: TaskStatus[StartValue],
+        **kwargs: Any,
+    ) -> Awaitable[Result]:
         '''
         Report readiness through Trio's ``task_status``.
 
         '''
         ...
+
+
+class TaskFn[StartValue, Result](Protocol):
+    '''
+    A task function needing only Trio's ``task_status`` to run.
+
+    - Give fully bound calls like ``TaskMngr.start_soon()``'s
+      ``run_soon()`` an exact signature. With ``TaskFnWithArgs``
+      alone, mypy 2.1 rejects these and infers ``Never`` for both
+      the startup value and the result.
+
+    '''
+    def __call__(
+        self,
+        /,
+        *,
+        task_status: TaskStatus[StartValue],
+    ) -> Awaitable[Result]:
+        '''
+        Report readiness without taking additional arguments.
+
+        '''
+        ...
+
+
+type _Startable[StartValue, Result] = (
+    TaskFn[StartValue, Result]
+    |TaskFnWithArgs[StartValue, Result]
+)
 
 
 @acm
@@ -431,12 +482,176 @@ def _validate_handle(
     return candidate
 
 
-async def _capture_child[S, *Args](
+def _check_launch_options(
     *,
-    handle: _Handle,
-    async_fn: _Startable[S, object, *Args],
-    args: tuple[*Args],
-    task_status: TaskStatus[S],
+    bound: inspect.BoundArguments,
+    fn_name: str,
+    name: object,
+    supervisor: Supervisor|None|_Omitted,
+) -> None:
+    '''
+    Reject launcher options that could silently steal a child value.
+
+    - A positional argument or explicit ``partial()`` binding
+      disambiguates the call. An unused child default does not.
+
+    - ``**kwargs`` alone doesn't declare a collision. Keep the set
+      of reserved names stable: adding one would silently change
+      what an existing child receives.
+
+    '''
+    # `async_fn` always selects the target. Its namesake on the
+    # child needs a partial only if the child requires it.
+    sig: inspect.Signature = bound.signature
+    key: str
+    option: object
+    role: str
+    for (
+        key,
+        option,
+        role,
+    ) in (
+        ('async_fn', _OMITTED, 'selects the callable'),
+        ('name', name, 'names the Trio task'),
+        ('supervisor', supervisor, 'selects the supervisor'),
+    ):
+        param: inspect.Parameter|None = sig.parameters.get(key)
+        if (
+            param is None
+            or
+            key in bound.arguments
+            or
+            param.kind not in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        ):
+            continue
+
+        if (
+            option is not _OMITTED
+            or
+            param.default is inspect.Parameter.empty
+        ):
+            raise TypeError(
+                f'`{key}=` {role} but also matches a child '
+                f'parameter. Bind the child value with '
+                f'`partial({fn_name}, {key}=...)`'
+            )
+
+
+def _prepare_call(
+    *,
+    method: Literal['start', 'start_soon'],
+    async_fn: Callable[..., Awaitable[object]],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    name: object,
+    supervisor: Supervisor|None|_Omitted,
+) -> tuple[object, Supervisor|None]:
+    '''
+    Validate a launch and return its task name and policy override.
+
+    - ``TaskMngr.start_soon()`` signals readiness before invoking
+      the child. Binding there would turn a typo into an isolated
+      failure under OCO. Never catch a running child's ``TypeError``
+      to diagnose a bad call.
+
+    - Check the target's declared signature without running it.
+      Opaque callables need an inspectable async wrapper.
+
+    '''
+    # A partial's signature hides positional bindings. If a child
+    # also accepts `**kwargs`, a duplicate can look legal. Check the
+    # underlying signature but still run the original callable.
+    target: Callable[..., Awaitable[object]] = async_fn
+    while isinstance(target, functools.partial):
+        kwargs = target.keywords | kwargs
+        # Python 3.14 fills `Placeholder` slots before appending
+        # args. Binding only needs the resulting positional count.
+        placeholder: object = getattr(functools, 'Placeholder', None)
+        if placeholder is not None:
+            slots: int = 0
+            arg: object
+            for arg in target.args:
+                if arg is placeholder:
+                    slots += 1
+
+            if slots > len(args):
+                supplied: int = len(args)
+                raise TypeError(
+                    f'TaskMngr.{method}() got {supplied} args for '
+                    f'{slots} `functools.Placeholder` slots'
+                )
+
+            args = args[slots:]
+
+        args = target.args + args
+        target = target.func
+
+    fn_name: str = getattr(target, '__name__', type(target).__name__)
+    call: str = f'TaskMngr.{method}() calling {fn_name!r}'
+    if method == 'start':
+        if 'task_status' in kwargs:
+            raise TypeError(
+                f'{call}: remove `task_status=`; Trio supplies it'
+            )
+
+        # Only check the shape here. Trio supplies the real status
+        # to `run_child()`; don't mutate the user's keyword dict.
+        kwargs = dict(kwargs, task_status=trio.TASK_STATUS_IGNORED)
+
+    try:
+        sig: inspect.Signature = inspect.signature(obj=target)
+    except (
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise TypeError(
+            f'{call}: cannot inspect the signature; '
+            f'wrap the target in an async function'
+        ) from exc
+
+    try:
+        # Report an unexpected keyword before the missing argument
+        # it misspells. Don't apply defaults: only an explicit child
+        # binding can disambiguate a launcher option.
+        bound: inspect.BoundArguments = sig.bind_partial(
+            *args,
+            **kwargs,
+        )
+        _check_launch_options(
+            bound=bound,
+            fn_name=fn_name,
+            name=name,
+            supervisor=supervisor,
+        )
+        sig.bind(*args, **kwargs)
+
+    except TypeError as exc:
+        raise TypeError(f'{call}: {exc}') from exc
+
+    # Name the user task, not `run_child` or `run_soon`.
+    if (
+        name is _OMITTED
+        or
+        name is None
+    ):
+        name = async_fn
+
+    if isinstance(supervisor, _Omitted):
+        supervisor = None
+
+    return name, supervisor
+
+
+async def _capture_child[StartValue, Result](
+    *,
+    handle: TaskHandle[Result],
+    async_fn: _Startable[StartValue, Result],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    task_status: TaskStatus[StartValue],
 ) -> None:
     '''
     Record the outcome before unwinding the child's private scope.
@@ -451,10 +666,11 @@ async def _capture_child[S, *Args](
     '''
     try:
         with handle._scope:
-            out: Value[object]|Error = await acapture(
+            out: Value[Result]|Error = await acapture(
                 async_fn,
                 *args,
                 task_status=task_status,
+                **kwargs,
             )
             handle._outcome = out
             if isinstance(out, Error):
@@ -507,14 +723,15 @@ class TaskMngr(
         '''
         return self._tn.cancel_scope
 
-    async def _start_managed[S, R, *Args](
+    async def _start_managed[StartValue, Result](
         self,
         *,
-        async_fn: _Startable[S, R, *Args],
-        args: tuple[*Args],
+        async_fn: _Startable[StartValue, Result],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
         name: object,
         supervisor: Supervisor|None,
-    ) -> tuple[TaskHandle[R], S]:
+    ) -> tuple[TaskHandle[Result], StartValue]:
         '''
         Run the supervisor and user function in one Trio task.
 
@@ -530,11 +747,13 @@ class TaskMngr(
         if supervisor is None:
             supervisor = self.supervisor
 
-        handle: _Handle|None = None
+        # The hook constructs a handle before it knows `Result`.
+        # Only `run_child()` supplies it, from this `async_fn`.
+        handle: TaskHandle[Result]|None = None
 
         async def run_child(
             *,
-            task_status: TaskStatus[S],
+            task_status: TaskStatus[StartValue],
         ) -> None:
             '''
             Publish the outcome to the hook before waking waiters.
@@ -554,12 +773,18 @@ class TaskMngr(
                 candidate: _Handle
                 async with supervisor(nursery=tn) as candidate:
                     try:
-                        handle = _validate_handle(candidate, task)
-                        self._handles.append(handle)
+                        fresh: _Handle = _validate_handle(
+                            candidate,
+                            task,
+                        )
+                        self._handles.append(fresh)
+                        # `mypy` needs positional `cast()` args.
+                        handle = cast(TaskHandle[Result], fresh)
                         await _capture_child(
                             handle=handle,
                             async_fn=async_fn,
                             args=args,
+                            kwargs=kwargs,
                             task_status=task_status,
                         )
                     except BaseException as exc:
@@ -616,29 +841,28 @@ class TaskMngr(
                 # still effective after the supervisor has exited.
                 await trio.lowlevel.checkpoint_if_cancelled()
 
-        # Name the user task, not `run_child`, in Trio's task tree.
-        if name is None:
-            name = async_fn
-
-        value: S = await start_or_cancel(
+        start_value: StartValue = await start_or_cancel(
             nursery=tn,
             async_fn=run_child,
             name=name,
         )
         assert handle is not None
-        # The hook constructs a handle before it knows `R`. Only
-        # `run_child()` supplies its result, from this `async_fn`.
-        return cast(typ=TaskHandle[R], val=handle), value
+        return handle, start_value
 
-    async def start[S, R, *Args](
+    async def start[StartValue, Result](
         self,
-        async_fn: _Startable[S, R, *Args],
-        *args: *Args,
-        name: object = None,
-        supervisor: Supervisor|None = None,
-    ) -> tuple[TaskHandle[R], S]:
+        /,
+        async_fn: _Startable[StartValue, Result],
+        *args: object,
+        name: object = _OMITTED,
+        supervisor: Supervisor|None|_Omitted = _OMITTED,
+        **kwargs: object,
+    ) -> tuple[TaskHandle[Result], StartValue]:
         '''
         Wait for readiness as in ``trio.Nursery.start()``.
+
+        - Forward child arguments as in ``start_soon()`` but let
+          Trio supply ``task_status``. Never bind it yourself.
 
         - Until readiness the starter owns cancellation and receives
           startup exceptions. Returning without readiness is a
@@ -651,31 +875,60 @@ class TaskMngr(
           child's hook may finish before this field is available.
 
         '''
-        handle: TaskHandle[R]
-        start_value: S
+        name, supervisor = _prepare_call(
+            method='start',
+            async_fn=async_fn,
+            args=args,
+            kwargs=kwargs,
+            name=name,
+            supervisor=supervisor,
+        )
+        handle: TaskHandle[Result]
+        start_value: StartValue
         handle, start_value = await self._start_managed(
             async_fn=async_fn,
             args=args,
+            kwargs=kwargs,
             name=name,
             supervisor=supervisor,
         )
         handle.start_value = start_value
         return handle, start_value
 
-    async def start_soon[R, *Args](
+    async def start_soon[Result](
         self,
-        async_fn: Callable[[*Args], Awaitable[R]],
-        *args: *Args,
-        name: object = None,
-        supervisor: Supervisor|None = None,
-    ) -> TaskHandle[R]:
+        /,
+        async_fn: Callable[..., Awaitable[Result]],
+        *args: object,
+        name: object = _OMITTED,
+        supervisor: Supervisor|None|_Omitted = _OMITTED,
+        **kwargs: object,
+    ) -> TaskHandle[Result]:
         '''
         Wait for supervisor setup, not user-function readiness.
 
-        The child may finish before the starter resumes. Its handle
-        still retains the outcome and can be joined repeatedly.
+        - Forward positional and keyword arguments to ``async_fn``.
+          Reserve ``async_fn``, ``name`` and ``supervisor`` for the
+          launcher. Bind colliding child keywords explicitly with
+          ``functools.partial()``.
+
+        - Both methods raise ``TypeError`` before supervisor setup
+          if the signature is unavailable or binding fails, even
+          under ``one_cancels_one``. The child's own exceptions
+          still follow the selected policy after handoff.
+
+        - The child may finish before the starter resumes. Its handle
+          still retains the outcome and can be joined repeatedly.
 
         '''
+        name, supervisor = _prepare_call(
+            method='start_soon',
+            async_fn=async_fn,
+            args=args,
+            kwargs=kwargs,
+            name=name,
+            supervisor=supervisor,
+        )
         # NOTE: internals of a nursery don't let you know what
         # the most recently spawned task is by order.. so we'd
         # have to either change that or do set ops.
@@ -686,21 +939,19 @@ class TaskMngr(
         async def run_soon(
             *,
             task_status: TaskStatus[None],
-        ) -> R:
+        ) -> Result:
             '''
             Release the starter once the hook has yielded a handle.
 
             '''
             task_status.started()
-            return await async_fn(*args)
+            return await async_fn(*args, **kwargs)
 
-        if name is None:
-            name = async_fn
-
-        handle: TaskHandle[R]
+        handle: TaskHandle[Result]
         handle, _ = await self._start_managed(
             async_fn=run_soon,
             args=(),
+            kwargs={},
             name=name,
             supervisor=supervisor,
         )
@@ -754,7 +1005,7 @@ if __name__ == '__main__':
         '''
         tm: TaskMngr
         async with open_taskman(
-            supervisor=partial(
+            supervisor=functools.partial(
                 add_task_handle_and_crash_handling,
                 debug_mode=True,
             ),
