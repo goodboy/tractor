@@ -107,6 +107,10 @@ class TaskHandle[Result](
     '''
     Observe or cancel one child, independently of its siblings.
 
+    - One handle represents one execution of a Trio task. Launching
+      the same callable again gives you a new task and handle. It
+      never replaces this task's start value, scope or outcome.
+
     - Inspect ``maybe_outcome``, ``maybe_result`` and ``maybe_error``
       without blocking or raising. ``Unresolved`` means that the
       requested information isn't available, not a returned ``None``.
@@ -784,7 +788,11 @@ class TaskMngr(
         '''
         Return a snapshot of running and finished tasks' handles.
 
-        Handles appear in the order handler setup finished.
+        - Handles appear in the order handler setup finished.
+
+        - The manager keeps each registered handle, including its
+          outcome and any saved traceback, for as long as the manager
+          lives. Joining a task doesn't remove it.
 
         '''
         return tuple(self._handles)
