@@ -61,7 +61,7 @@ from tractor.runtime._state import (
 )
 from tractor.log import get_logger
 from tractor.trionics import (
-    Supervisor,
+    TaskHandler,
     is_multi_cancelled,
     one_cancels_one,
 )
@@ -305,7 +305,7 @@ async def _task_post_mortem() -> None:
 
     '''
     err: BaseException|None = sys.exception()
-    assert err is not None, 'Missing supervised task exception'
+    assert err is not None, 'Missing child task exception'
     if current_actor(err_on_no_runtime=False) is None:
         pdbp.xpm()
         return
@@ -318,7 +318,7 @@ async def _task_post_mortem() -> None:
 
 #: Isolate ordinary task failures after startup. Use ``pdbp.xpm()``
 #: in plain Trio and ``tractor.post_mortem()`` in debug actors.
-debug_on_task_error: Supervisor = partial(
+debug_on_task_error: TaskHandler = partial(
     one_cancels_one,
     # Enable the hook without changing the actor's debug mode.
     debug_mode=True,

@@ -19,7 +19,7 @@ from tractor.trionics import (
 
 class TimedHandle(TaskHandle[object]):
     '''
-    Record elapsed seconds when the supervisor exits.
+    Record elapsed seconds when the task handler exits.
 
     '''
     elapsed_s: float|None = None
@@ -28,7 +28,6 @@ class TimedHandle(TaskHandle[object]):
 @acm
 async def timed(
     *,
-    tm: TaskMngr,
     handle: TaskHandle[object],
 ) -> AsyncGenerator[None]:
     '''
@@ -46,13 +45,13 @@ async def timed(
 
 async def main() -> None:
     '''
-    Stop one task and read its timing after supervisor teardown.
+    Stop one task and read its timing after handler teardown.
 
     '''
     tm: TaskMngr
     async with open_taskman(
         task_handle_factory=TimedHandle,
-        supervisor=timed,
+        task_handler=timed,
     ) as tm:
         handle: TaskHandle[None] = await tm.start_soon(
             async_fn=trio.sleep_forever,

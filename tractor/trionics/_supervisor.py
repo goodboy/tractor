@@ -15,13 +15,13 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 '''
-Supervise individual tasks inside a ``trio.Nursery``.
+Manage individual tasks inside a ``trio.Nursery``.
 
 - ``TaskMngr.start()`` waits for the child's own readiness signal
   and returns ``(handle, start_value)``. ``TaskMngr.start_soon()``
-  waits only for supervisor setup and returns the handle alone.
+  waits only for handler setup and returns the handle alone.
 
-- The default supervisor lets Trio cancel siblings on failure.
+- The default task handler lets Trio cancel siblings on failure.
   ``one_cancels_one`` isolates ordinary failures after startup
   without changing how tasks are observed.
 
@@ -111,7 +111,7 @@ class TaskHandle[Result](
       without blocking or raising. ``Unresolved`` means that the
       requested information isn't available, not a returned ``None``.
 
-    - The supervisor can inspect the child's outcome during teardown.
+    - The handler can inspect the child's outcome during teardown.
       ``join()`` also waits for that teardown. Cancelling a waiter
       doesn't cancel the child or interfere with other readers.
 
@@ -139,7 +139,7 @@ class TaskHandle[Result](
         - With ``TaskMngr.start()``, the child signals readiness
           by calling ``task_status.started()``. Before the transfer,
           the caller awaiting ``start()`` receives startup errors.
-          Afterwards, the supervisor can isolate ordinary failures.
+          Afterwards, the handler can isolate ordinary failures.
 
         - ``TaskMngr.start_soon()`` signals readiness just before
           calling ``async_fn``, not when the function is ready.
@@ -236,7 +236,7 @@ class TaskHandle[Result](
 
     async def join(self) -> None:
         '''
-        Wait for supervisor exit without reporting the child error.
+        Wait for handler exit without reporting the child error.
 
         '''
         if current_task() is self.lowlevel_task:
@@ -252,7 +252,7 @@ class TaskHandle[Result](
         - Use ``TaskHandle.wait_for_result()`` for repeatable reads,
           even after someone has unwrapped the box.
 
-        - A supervisor can share the handle and then fail during
+        - A handler can share the handle and then fail during
           setup. In that case ``async_fn`` never ran, so there's no
           outcome to return. Raise ``RuntimeError`` after joining.
 
@@ -268,7 +268,7 @@ class TaskHandle[Result](
         return out
 
     # ?TODO, do we need a synchronous `TaskHandle.unwrap()` when
-    # supervisors can already inspect `TaskHandle.maybe_outcome`?
+    # handlers can already inspect `TaskHandle.maybe_outcome`?
     # How would we avoid replaying the child's `trio.Cancelled`?
 
     def _raise_failure(self, exc: BaseException) -> None:
@@ -330,19 +330,19 @@ class TaskHandleFactory(Protocol):
         ...
 
 
-class Supervisor(Protocol):
+class TaskHandler(Protocol):
     '''
     Wrap ``async_fn`` in an async context manager in the child task.
 
-    - ``TaskMngr`` passes itself and the handle it already created.
-      Use ``@asynccontextmanager`` with a bare ``yield``. The
-      manager records the outcome on that handle before resuming
-      the supervisor.
+    - ``TaskMngr`` passes only the child's ``handle``. Bind any
+      extra arguments with ``functools.partial()``. Use a bare
+      ``yield`` in an ``@asynccontextmanager``. The manager records
+      the outcome on that handle before resuming the handler.
 
     - If ``async_fn`` raises before readiness, catching the error
       at ``yield`` doesn't hide it from the caller awaiting
-      ``TaskMngr.start()``. Check ``handle.has_started`` before
-      restarting if the caller should retry failed launches.
+      ``TaskMngr.start()``. A replacement has its own handshake:
+      starting one here can duplicate the caller's retry.
 
     - After readiness, catch ordinary exceptions at ``yield`` to
       isolate them or let them escape to cancel siblings. Fatal
@@ -354,17 +354,16 @@ class Supervisor(Protocol):
 
     - Setup and teardown can both await under ancestor cancellation
       rules. Inspect the handle in ``finally`` rather than joining
-      your own task. Other tasks wait for the supervisor to exit.
+      your own task. Other tasks wait for the handler to exit.
 
     '''
     def __call__(
         self,
         *,
-        tm: TaskMngr,
         handle: _Handle,
     ) -> AbstractAsyncContextManager[None]:
         '''
-        Build the hook for one task managed by ``tm``.
+        Build the context manager for this execution.
 
         '''
         ...
@@ -435,23 +434,18 @@ type _Startable[StartValue, Result] = (
 )
 
 
-def one_cancels_all(
-    *,
-    tm: TaskMngr,
-    handle: _Handle,
-) -> nullcontext[None]:
+def one_cancels_all(*, handle: _Handle) -> nullcontext[None]:
     '''
     Let Trio cancel siblings on an unhandled failure after startup.
 
     '''
-    # Cancelling `tm.cancel_scope` alone loses the failure.
+    # Cancelling the nursery alone would lose the failure.
     return nullcontext()
 
 
 @acm
 async def one_cancels_one(
     *,
-    tm: TaskMngr,
     handle: _Handle,
     debug_mode: bool = False,
     repl_fn: Callable[[], Awaitable[None]|None] = pdbp.xpm,
@@ -469,7 +463,7 @@ async def one_cancels_one(
       inspects the child's traceback.
 
     - For automatic debugger selection, pass the preset
-      ``tractor.devx.debug_on_task_error`` as the ``supervisor``
+      ``tractor.devx.debug_on_task_error`` as the ``task_handler``
       to ``open_taskman()`` instead.
 
     '''
@@ -505,7 +499,7 @@ def _validate_handle(
     task: Task,
 ) -> _Handle:
     '''
-    Check the factory result before entering the supervisor.
+    Check the factory result before entering the task handler.
 
     '''
     name: str = task.name
@@ -537,7 +531,7 @@ def _validate_handle(
     return candidate
 
 
-def _check_supervisor_yield(
+def _check_handler_yield(
     task: Task,
     value: object,
 ) -> None:
@@ -549,7 +543,7 @@ def _check_supervisor_yield(
         kind: str = type(value).__qualname__
         name: str = task.name
         raise RuntimeError(
-            f'Task supervisor for {name!r} yielded {kind!r}, '
+            f'Task handler for {name!r} yielded {kind!r}, '
             f'expected None. Use `task_handle_factory=` to '
             f'customize the handle.'
         )
@@ -560,7 +554,7 @@ def _check_launch_options(
     bound: inspect.BoundArguments,
     fn_name: str,
     name: object,
-    supervisor: Supervisor|None|_Omitted,
+    task_handler: TaskHandler|None|_Omitted,
 ) -> None:
     '''
     Reject launcher options that could silently steal a child value.
@@ -586,7 +580,7 @@ def _check_launch_options(
     ) in (
         ('async_fn', _OMITTED, 'selects the callable'),
         ('name', name, 'names the Trio task'),
-        ('supervisor', supervisor, 'selects the supervisor'),
+        ('task_handler', task_handler, 'selects the task handler'),
     ):
         param: inspect.Parameter|None = sig.parameters.get(key)
         if (
@@ -620,8 +614,8 @@ def _prepare_call(
     args: tuple[object, ...],
     kwargs: dict[str, object],
     name: object,
-    supervisor: Supervisor|None|_Omitted,
-) -> tuple[object, Supervisor|None]:
+    task_handler: TaskHandler|None|_Omitted,
+) -> tuple[object, TaskHandler|None]:
     '''
     Validate a launch and return its task name and policy override.
 
@@ -697,7 +691,7 @@ def _prepare_call(
             bound=bound,
             fn_name=fn_name,
             name=name,
-            supervisor=supervisor,
+            task_handler=task_handler,
         )
         sig.bind(*args, **kwargs)
 
@@ -712,10 +706,10 @@ def _prepare_call(
     ):
         name = async_fn
 
-    if isinstance(supervisor, _Omitted):
-        supervisor = None
+    if isinstance(task_handler, _Omitted):
+        task_handler = None
 
-    return name, supervisor
+    return name, task_handler
 
 
 async def _capture_child[StartValue, Result](
@@ -730,11 +724,11 @@ async def _capture_child[StartValue, Result](
     Record the outcome before unwinding the child's private scope.
 
     - Let ``TaskHandle._scope`` absorb its own cancellation before
-      the supervisor resumes, including nested nursery cancellations.
+      the handler resumes, including nested nursery cancellations.
 
-    - Raise everything else through the supervisor's ``yield``.
+    - Raise everything else through the handler's ``yield``.
       Resuming normally would bypass the cancellation check in a
-      supervisor's ``trio.fail_after()``.
+      handler's ``trio.fail_after()``.
 
     '''
     try:
@@ -765,23 +759,23 @@ class TaskMngr(
     eq=False,
 ):
     '''
-    Run supervised tasks and retain their handles for inspection.
+    Run child tasks and retain their handles for inspection.
 
-    - A per-call ``supervisor`` overrides ``TaskMngr.supervisor``.
-      Pass ``None`` to inherit the default.
+    - Both launchers accept ``task_handler=`` to override
+      ``TaskMngr.task_handler``. Pass ``None`` to inherit it.
 
     - ``TaskMngr.task_handle_factory`` builds one handle per child
-      before supervisor entry. The supervisor, manager and caller
-      all use that same instance, regardless of policy overrides.
+      before handler entry. The handler, manager and caller all use
+      that same instance, regardless of policy overrides.
 
-    - A handle first appears in ``TaskMngr.handles`` after supervisor
+    - A handle first appears in ``TaskMngr.handles`` after handler
       setup and before the call to ``async_fn``. If setup fails,
       there's no entry. If ``async_fn`` fails before signalling
       readiness, the handle still records the exception.
 
     '''
     _tn: Nursery
-    supervisor: Supervisor = one_cancels_all
+    task_handler: TaskHandler = one_cancels_all
     task_handle_factory: TaskHandleFactory = TaskHandle[object]
     _handles: list[_Handle] = msgspec.field(default_factory=list)
 
@@ -790,7 +784,7 @@ class TaskMngr(
         '''
         Return a snapshot of running and finished tasks' handles.
 
-        Handles appear in the order supervisor setup finished.
+        Handles appear in the order handler setup finished.
 
         '''
         return tuple(self._handles)
@@ -810,22 +804,22 @@ class TaskMngr(
         args: tuple[object, ...],
         kwargs: dict[str, object],
         name: object,
-        supervisor: Supervisor|None,
+        task_handler: TaskHandler|None,
     ) -> tuple[TaskHandle[Result], StartValue]:
         '''
-        Run the supervisor and user function in one Trio task.
+        Run the handler and user function in one Trio task.
 
         - Bind the handle before the child can signal readiness.
           Only Trio's own ``task_status`` transfers ownership.
 
-        - Only ``async_fn`` runs under ``outcome.acapture()``. Hook
-          faults reach the starter before handoff and the destination
-          nursery afterwards.
+        - Only ``async_fn`` runs under ``outcome.acapture()``.
+          Handler faults reach the starter before handoff and the
+          destination nursery afterwards.
 
         '''
         tn: Nursery = self._tn
-        if supervisor is None:
-            supervisor = self.supervisor
+        if task_handler is None:
+            task_handler = self.task_handler
 
         handle: TaskHandle[Result]|None = None
 
@@ -834,12 +828,12 @@ class TaskMngr(
             task_status: TaskStatus[StartValue],
         ) -> None:
             '''
-            Publish the outcome to the hook before waking waiters.
+            Publish the outcome to the handler before waking waiters.
 
-            - The supervisor wraps the private scope. It can isolate
+            - The handler wraps the private scope. It can isolate
               ordinary failures only after Trio transfers ownership.
 
-            - Remember mandatory errors until the supervisor exits.
+            - Remember mandatory errors until the handler exits.
               Even if it suppresses or replaces one, the starter or
               destination nursery must still see it.
 
@@ -859,12 +853,9 @@ class TaskMngr(
             required: BaseException|None = None
             try:
                 value: object
-                async with supervisor(
-                    tm=self,
-                    handle=fresh,
-                ) as value:
+                async with task_handler(handle=fresh) as value:
                     try:
-                        _check_supervisor_yield(task, value)
+                        _check_handler_yield(task, value)
                         self._handles.append(fresh)
                         await _capture_child(
                             handle=handle,
@@ -891,7 +882,7 @@ class TaskMngr(
                     raise
 
                 if fault is not required:
-                    # A supervisor's own nursery can wrap the child
+                    # A handler's own nursery can wrap the child
                     # error. Don't report that same error twice.
                     if (
                         isinstance(fault, BaseExceptionGroup)
@@ -907,7 +898,7 @@ class TaskMngr(
                         raise
 
                     raise BaseExceptionGroup(
-                        'Child and task supervisor both failed',
+                        'Child and task handler both failed',
                         [child, fault],
                     ) from None
 
@@ -923,9 +914,9 @@ class TaskMngr(
                 if failure is not None:
                     raise failure
 
-                # Never replay a supervisor's expired cancellation
-                # into an unrelated nursery. Recheck only ancestors
-                # still effective after the supervisor has exited.
+                # Never replay a handler's expired cancellation into
+                # an unrelated nursery. Recheck only ancestors still
+                # effective after the handler has exited.
                 await trio.lowlevel.checkpoint_if_cancelled()
 
         start_value: StartValue = await start_or_cancel(
@@ -942,7 +933,7 @@ class TaskMngr(
         async_fn: _Startable[StartValue, Result],
         *args: object,
         name: object = _OMITTED,
-        supervisor: Supervisor|None|_Omitted = _OMITTED,
+        task_handler: TaskHandler|None|_Omitted = _OMITTED,
         **kwargs: object,
     ) -> tuple[TaskHandle[Result], StartValue]:
         '''
@@ -959,16 +950,16 @@ class TaskMngr(
           ``started(None)``. Unpack ``handle, _`` to ignore it.
 
         - The starter records ``TaskHandle.start_value``, so a fast
-          child's hook may finish before this field is available.
+          child's handler may finish before this field is available.
 
         '''
-        name, supervisor = _prepare_call(
+        name, task_handler = _prepare_call(
             method='start',
             async_fn=async_fn,
             args=args,
             kwargs=kwargs,
             name=name,
-            supervisor=supervisor,
+            task_handler=task_handler,
         )
         handle: TaskHandle[Result]
         start_value: StartValue
@@ -977,7 +968,7 @@ class TaskMngr(
             args=args,
             kwargs=kwargs,
             name=name,
-            supervisor=supervisor,
+            task_handler=task_handler,
         )
         handle.start_value = start_value
         return handle, start_value
@@ -988,18 +979,19 @@ class TaskMngr(
         async_fn: Callable[..., Awaitable[Result]],
         *args: object,
         name: object = _OMITTED,
-        supervisor: Supervisor|None|_Omitted = _OMITTED,
+        task_handler: TaskHandler|None|_Omitted = _OMITTED,
         **kwargs: object,
     ) -> TaskHandle[Result]:
         '''
-        Wait for supervisor setup, not user-function readiness.
+        Wait for handler setup, not user-function readiness.
 
         - Forward positional and keyword arguments to ``async_fn``.
-          Reserve ``async_fn``, ``name`` and ``supervisor`` for the
-          launcher. Bind colliding child keywords explicitly with
-          ``functools.partial()``.
+          Reserve ``async_fn``, ``name`` and ``task_handler`` for
+          the launcher. Bind colliding child keywords explicitly
+          with ``functools.partial()``. Both launchers now forward
+          ``supervisor=`` to the child, even through ``**kwargs``.
 
-        - Both methods raise ``TypeError`` before supervisor setup
+        - Both methods raise ``TypeError`` before handler setup
           if the signature is unavailable or binding fails, even
           under ``one_cancels_one``. The child's own exceptions
           still follow the selected policy after handoff.
@@ -1008,13 +1000,13 @@ class TaskMngr(
           still retains the outcome and can be joined repeatedly.
 
         '''
-        name, supervisor = _prepare_call(
+        name, task_handler = _prepare_call(
             method='start_soon',
             async_fn=async_fn,
             args=args,
             kwargs=kwargs,
             name=name,
-            supervisor=supervisor,
+            task_handler=task_handler,
         )
         # NOTE: internals of a nursery don't let you know what
         # the most recently spawned task is by order.. so we'd
@@ -1028,7 +1020,7 @@ class TaskMngr(
             task_status: TaskStatus[None],
         ) -> Result:
             '''
-            Signal readiness after supervisor setup, before calling
+            Signal readiness after handler setup, before calling
             ``async_fn``.
 
             '''
@@ -1041,14 +1033,14 @@ class TaskMngr(
             args=(),
             kwargs={},
             name=name,
-            supervisor=supervisor,
+            task_handler=task_handler,
         )
         return handle
 
 
 @acm
 async def open_taskman(
-    supervisor: Supervisor = one_cancels_all,
+    task_handler: TaskHandler = one_cancels_all,
     *,
     task_handle_factory: TaskHandleFactory = TaskHandle,
     strict_exception_groups: bool|None = None,
@@ -1057,15 +1049,15 @@ async def open_taskman(
     Open a task manager and join its children on normal scope exit.
 
     - By default ``one_cancels_all`` preserves Trio's fail-fast
-      behavior while retaining every supervised child's outcome.
+      behavior while retaining each child's outcome.
 
     - Pass ``one_cancels_one`` for failure isolation or supply a
-      custom ``Supervisor`` accepting ``tm=`` and ``handle=``.
+      custom ``TaskHandler`` accepting only ``handle=``.
 
     - ``task_handle_factory`` defaults to ``TaskHandle``. Pass a
       subclass or a synchronous factory to attach custom state.
       The manager calls it with ``lowlevel_task=`` inside each
-      child before entering the supervisor.
+      child before entering the handler.
 
     '''
     tn: Nursery
@@ -1074,7 +1066,7 @@ async def open_taskman(
     ) as tn:
         yield TaskMngr(
             _tn=tn,
-            supervisor=supervisor,
+            task_handler=task_handler,
             task_handle_factory=task_handle_factory,
         )
 
@@ -1100,7 +1092,7 @@ if __name__ == '__main__':
         '''
         tm: TaskMngr
         async with open_taskman(
-            supervisor=functools.partial(
+            task_handler=functools.partial(
                 one_cancels_one,
                 debug_mode=True,
             ),

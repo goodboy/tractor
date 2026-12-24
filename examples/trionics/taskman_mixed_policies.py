@@ -59,7 +59,7 @@ async def main() -> None:
             await send.send(value=19)
             update: TaskHandle[None] = await tm.start_soon(
                 async_fn=update_dashboard,
-                supervisor=one_cancels_one,
+                task_handler=one_cancels_one,
             )
             try:
                 await update.wait_for_result()

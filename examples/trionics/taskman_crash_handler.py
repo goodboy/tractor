@@ -3,7 +3,7 @@ Inspect a failed task with or without a post-mortem debugger.
 
 Run ``python -m examples.trionics.taskman_crash_handler``. Add
 ``--pdb`` to inspect ``payload`` in the failing task, then type
-``continue`` to let the supervisor finish.
+``continue`` to let the task handler finish.
 
 '''
 import argparse
@@ -14,8 +14,8 @@ from typing_extensions import Sentinel
 
 from tractor.devx import debug_on_task_error
 from tractor.trionics import (
-    Supervisor,
     TaskHandle,
+    TaskHandler,
     TaskMngr,
     one_cancels_one,
     open_taskman,
@@ -36,14 +36,14 @@ async def main(*, debug: bool = False) -> None:
     Isolate the same failure whether or not we enter the debugger.
 
     '''
-    supervisor: Supervisor = one_cancels_one
+    task_handler: TaskHandler = one_cancels_one
     if debug:
         # Plain Trio uses `pdbp`. In an actor the preset defers
         # to the runtime's debug mode and coordinated terminal lock.
-        supervisor = debug_on_task_error
+        task_handler = debug_on_task_error
 
     tm: TaskMngr
-    async with open_taskman(supervisor=supervisor) as tm:
+    async with open_taskman(task_handler=task_handler) as tm:
         handle: TaskHandle[int] = await tm.start_soon(
             async_fn=decode,
         )

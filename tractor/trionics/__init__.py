@@ -45,10 +45,10 @@ from ._tn import (
     maybe_open_nursery as maybe_open_nursery,
 )
 from ._supervisor import (
-    Supervisor as Supervisor,
     TaskCancelled as TaskCancelled,
     TaskHandle as TaskHandle,
     TaskHandleFactory as TaskHandleFactory,
+    TaskHandler as TaskHandler,
     TaskMngr as TaskMngr,
     Unresolved as Unresolved,
     one_cancels_all as one_cancels_all,

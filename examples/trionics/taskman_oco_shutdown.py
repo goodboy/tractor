@@ -70,7 +70,7 @@ async def main() -> None:
     # Keep the channel open: closing it would also end the loop.
     with send:
         tm: TaskMngr
-        async with open_taskman(supervisor=one_cancels_one) as tm:
+        async with open_taskman(task_handler=one_cancels_one) as tm:
             server: TaskHandle[None] = await tm.start_soon(
                 async_fn=serve,
             )

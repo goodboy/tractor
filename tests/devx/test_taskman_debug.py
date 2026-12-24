@@ -1,5 +1,5 @@
 '''
-Post-mortem debugger selection for supervised Trio tasks.
+Post-mortem debugger selection in a Trio task handler.
 
 '''
 import bdb
@@ -102,14 +102,14 @@ def test_debug_on_task_error(
         '''
         raise fault
 
-    async def supervise() -> None:
+    async def check_handler() -> None:
         '''
         Observe the isolated failure before nursery teardown.
 
         '''
         tm: TaskMngr
         async with open_taskman(
-            supervisor=tractor.devx.debug_on_task_error,
+            task_handler=tractor.devx.debug_on_task_error,
         ) as tm:
             handle: TaskHandle[None] = await tm.start_soon(
                 async_fn=fail,
@@ -130,13 +130,13 @@ def test_debug_on_task_error(
 
         '''
         if actor_debug is None:
-            await supervise()
+            await check_handler()
             return
 
         async with tractor.open_root_actor(
             registry_addrs=[reg_addr],
             debug_mode=actor_debug,
         ):
-            await supervise()
+            await check_handler()
 
     trio.run(async_fn=main)
