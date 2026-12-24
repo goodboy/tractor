@@ -48,6 +48,7 @@ from ._supervisor import (
     Supervisor as Supervisor,
     TaskCancelled as TaskCancelled,
     TaskHandle as TaskHandle,
+    TaskHandleFactory as TaskHandleFactory,
     TaskMngr as TaskMngr,
     Unresolved as Unresolved,
     one_cancels_all as one_cancels_all,

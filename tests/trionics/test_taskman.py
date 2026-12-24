@@ -40,6 +40,7 @@ from tractor.trionics import (
     Supervisor,
     TaskCancelled,
     TaskHandle,
+    TaskHandleFactory,
     TaskMngr,
     Unresolved,
     one_cancels_all,
@@ -493,6 +494,7 @@ def test_cancel_before_started(
             handle, = tm.handles
             await handle.join()
             assert handle.start_value is Unresolved
+            assert not handle.has_started
             assert not handle.cancel_called
             if absorb:
                 assert handle.maybe_result is None
@@ -507,9 +509,11 @@ def test_startup_failures_reach_starter() -> None:
     '''
     An isolating supervisor must not hide a failed startup.
 
-    - Raise before ``started()``. If the hook consumes that error,
-      Trio reports missing readiness instead. Check the original
-      exception by identity at the call to ``start()``.
+    - Raise before ``started()``. ``one_cancels_one`` catches the
+      error at ``yield``. Unless ``TaskMngr`` re-raises it, Trio
+      sees a normal return without readiness and reports a protocol
+      error instead. Check the original exception by identity at
+      the call to ``start()``.
 
     - Return normally without calling ``started()`` in the same
       nursery. Only this case should raise Trio's protocol error.
@@ -561,6 +565,8 @@ def test_startup_failures_reach_starter() -> None:
         failed: Handle
         returned: Handle
         failed, returned = tm.handles
+        assert not failed.has_started
+        assert not returned.has_started
         assert failed.maybe_error is fault
         assert returned.maybe_result is None
         assert returned.start_value is Unresolved
@@ -589,7 +595,8 @@ def test_second_started_is_a_child_failure(
     - An iterable handle erased both element types. Require a real
       tuple with the original handle and first value, even for
       ``None`` or ``Unresolved``. ``TaskHandle.wait_for_result()``
-      must raise Trio's duplicate call error.
+      must raise Trio's duplicate call error. ``has_started`` must
+      report the transfer even when the payload looks unresolved.
 
     '''
     async def child(
@@ -621,6 +628,7 @@ def test_second_started_is_a_child_failure(
             assert handle is tm.handles[0]
             assert not isinstance(handle, Iterable)
             assert start_value is first
+            assert handle.has_started
             assert handle.start_value is first
             caught: pytest.ExceptionInfo[RuntimeError]
             with pytest.raises(
@@ -653,41 +661,60 @@ def test_per_call_override_and_fallback(
     soon: bool,
 ) -> None:
     '''
-    A per-call supervisor must override either nursery default.
+    A per-call supervisor must not replace the manager's factory.
 
     - The prototype ignored the override and dropped ``name``.
-      Yield a tagged subclass only for the custom policy, then
-      check both task names and each handle's actual type.
+      Mark only the task supervised by ``tagged()``. Both launches
+      must still use the factory in the actual child, not its
+      starter. Check the names and both identities independently.
 
-    - Both methods retain the exact handles in yield order, even
-      for immediate returns. Compare the tagged handle by identity
-      and require that only ``start()`` returns a pair.
+    - ``child()`` returns without a checkpoint. The hook must see
+      ``handle.has_started`` before the caller can record the
+      readiness value. Only ``start()`` should return a pair.
 
     '''
     names: list[str] = []
 
     class Tagged(TaskHandle[object]):
         '''
-        Distinguish a custom supervisor's handle by its type.
+        Record which task ran the custom supervisor.
 
         '''
-        tag: str = 'custom'
+        tagged: bool = False
 
-    yielded: list[Tagged] = []
+    created: list[Tagged] = []
+    managers: list[TaskMngr] = []
+
+    def make_handle(*, lowlevel_task: Task) -> Tagged:
+        '''
+        Capture the factory's actual return value before hook entry.
+
+        '''
+        assert lowlevel_task is current_task()
+        handle: Tagged = Tagged(lowlevel_task=lowlevel_task)
+        created.append(handle)
+        return handle
 
     @acm
     async def tagged(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Tagged]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
-        Inspect the result on the same subclass instance we yielded.
+        Inspect one manager-owned instance across the handoff.
 
         '''
-        handle: Tagged = Tagged(lowlevel_task=current_task())
-        yielded.append(handle)
-        yield handle
-        assert current_task().parent_nursery is nursery
+        managers.append(tm)
+        assert isinstance(handle, Tagged)
+        assert handle is created[-1]
+        assert handle.lowlevel_task is current_task()
+        started_on_entry: bool = handle.has_started
+        assert not started_on_entry
+        handle.tagged = True
+        yield
+        assert handle.has_started
+        assert handle.start_value is Unresolved
         assert handle.maybe_result == 'done'
 
     async def child(
@@ -714,7 +741,10 @@ def test_per_call_override_and_fallback(
             override = one_cancels_one
 
         tm: TaskMngr
-        async with open_taskman(supervisor) as tm:
+        async with open_taskman(
+            supervisor=supervisor,
+            task_handle_factory=make_handle,
+        ) as tm:
             handle: TaskHandle[str]
             fallback: TaskHandle[str]
             if soon:
@@ -748,16 +778,14 @@ def test_per_call_override_and_fallback(
                 assert handle.start_value is ready
                 assert fallback.start_value is fallback_ready
 
-            assert isinstance(handle, Tagged) is not custom_default
-            assert isinstance(fallback, Tagged) is custom_default
-            custom: Tagged
-            custom, = yielded
-            if custom_default:
-                assert fallback is custom
-
-            else:
-                assert handle is custom
-
+            assert managers == [tm]
+            first: Tagged
+            second: Tagged
+            first, second = created
+            assert first is handle
+            assert second is fallback
+            assert first.tagged is not custom_default
+            assert second.tagged is custom_default
             assert tm.handles == (handle, fallback)
             assert await handle.wait_for_result() == 'done'
             assert await fallback.wait_for_result() == 'done'
@@ -883,7 +911,7 @@ def test_bad_launch_arguments(
       unrelated keyword doesn't resolve the collision.
 
     - Even an opaque callable must fail before handoff. A
-      ``TypeError`` raised by the worker after readiness is a real
+      ``TypeError`` raised by ``worker()`` after readiness is a real
       task failure. It must still be isolated on its handle.
 
     '''
@@ -1151,7 +1179,7 @@ def test_crash_repl(
 
     async def fail() -> None:
         '''
-        Crash after the supervisor has handed off the handle.
+        Crash just after ``start_soon()`` signals readiness.
 
         '''
         raise fault
@@ -1393,15 +1421,15 @@ def test_failure_policy(
     @acm
     async def consume(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Handle]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
         Suppress the fatal error after checking its recorded outcome.
 
         '''
-        handle: Handle = TaskHandle(lowlevel_task=current_task())
         try:
-            yield handle
+            yield
         except _Fatal as exc:
             assert handle.maybe_error is exc
             consumed.append(exc)
@@ -1496,19 +1524,26 @@ def test_supervisor_faults_escape(
     - Check the generator's ``finally`` marker in all four cases,
       including an extra yield that leaves the hook suspended.
 
+    - Share the handle before setup fails. ``join()`` must return,
+      but ``child()`` never ran. Check that the handle has no
+      outcome and doesn't appear in ``TaskMngr.handles``.
+
     '''
     closed: list[bool] = []
+    seen: list[Handle] = []
     fault: ArithmeticError = ArithmeticError('supervisor error')
 
     @acm
     async def broken(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Handle]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
         Fail on the selected side of the generator's first yield.
 
         '''
+        seen.append(handle)
         try:
             if phase == 'setup':
                 if malformed:
@@ -1516,11 +1551,9 @@ def test_supervisor_faults_escape(
 
                 raise fault
 
-            task: Task = current_task()
-            handle: Handle = TaskHandle(lowlevel_task=task)
-            yield handle
+            yield
             if malformed:
-                yield handle
+                yield
 
             raise fault
 
@@ -1568,6 +1601,17 @@ def test_supervisor_faults_escape(
                     await tm.start(async_fn=child)
 
                 check_supervisor_error(exc=caught.value)
+                handle: Handle
+                handle, = seen
+                assert not tm.handles
+                await handle.join()
+                assert not handle.has_started
+                assert not handle.has_outcome
+                with pytest.raises(
+                    expected_exception=RuntimeError,
+                    match='before calling `async_fn`',
+                ):
+                    await handle.wait_for_outcome()
 
             else:
                 await tm.start(async_fn=child)
@@ -1616,21 +1660,22 @@ def test_startup_failure_during_supervisor_exit(wrap: bool) -> None:
     @acm
     async def supervise(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Handle]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
         Wrap the startup error or replace it during teardown.
 
         '''
-        handle: Handle = TaskHandle(lowlevel_task=current_task())
         if wrap:
             async with trio.open_nursery():
-                yield handle
+                yield
 
         else:
             try:
-                yield handle
+                yield
             finally:
+                assert not handle.has_started
                 assert handle.maybe_error is startup
                 raise teardown
 
@@ -1671,16 +1716,108 @@ def test_startup_failure_during_supervisor_exit(wrap: bool) -> None:
     _run(main)
 
 
-def test_reject_invalid_handle() -> None:
+@pytest.mark.parametrize(
+    argnames='invalid',
+    argvalues=['wrong-type', 'wrong-task', 'resolved', 'async'],
+)
+def test_reject_invalid_handle(
+    invalid: Literal[
+        'wrong-type',
+        'wrong-task',
+        'resolved',
+        'async',
+    ],
+) -> None:
     '''
-    An invalid hook must fail before publishing or running a child.
+    Reject an invalid factory result before the hook sees it.
 
-    - The old protocol accepted arbitrary objects. Yield a string
-      from an async generator and require a contextual startup
-      error rather than a later missing-attribute failure.
+    - A string would fail on attribute access. A handle for the
+      starter or one with an existing outcome would give observers
+      the wrong execution. Return each from the same factory.
 
-    - Even a supervisor that catches ``RuntimeError`` must not hide
-      the validation fault. Check that it saw the error, ran its
+    - An async factory would delay handle creation. Return a
+      coroutine and require rejection without running its body.
+      No invalid result may reach the hook or ``TaskMngr.handles``.
+
+    '''
+    async def main() -> None:
+        '''
+        Keep the starter's task for the wrong-task factory case.
+
+        '''
+        starter: Task = current_task()
+        seen: list[Handle] = []
+
+        async def deferred() -> Handle:
+            '''
+            The manager must not await a factory result.
+
+            '''
+            pytest.fail(reason='awaited an asynchronous factory')
+
+        def factory(
+            *,
+            lowlevel_task: Task,
+        ) -> Handle|str|Awaitable[Handle]:
+            '''
+            Violate exactly one requirement on the fresh handle.
+
+            '''
+            if invalid == 'async':
+                return deferred()
+
+            if invalid == 'wrong-type':
+                return 'not a handle'
+
+            if invalid == 'wrong-task':
+                return TaskHandle(lowlevel_task=starter)
+
+            return TaskHandle(
+                lowlevel_task=lowlevel_task,
+                _outcome=Value(value=None),
+            )
+
+        @acm
+        async def unexpected(
+            *,
+            tm: TaskMngr,
+            handle: Handle,
+        ) -> AsyncGenerator[None]:
+            '''
+            A supervisor must never receive a rejected handle.
+
+            '''
+            seen.append(handle)
+            yield
+
+        tm: TaskMngr
+        async with open_taskman(
+            supervisor=unexpected,
+            task_handle_factory=cast(TaskHandleFactory, factory),
+        ) as tm:
+            with pytest.raises(
+                expected_exception=RuntimeError,
+                match='factory.*TaskHandle',
+            ):
+                await tm.start_soon(
+                    async_fn=trio.lowlevel.checkpoint,
+                )
+
+            assert not seen
+            assert not tm.handles
+
+    _run(main)
+
+
+def test_reject_replacement_handle() -> None:
+    '''
+    A supervisor must not replace the manager's task handle.
+
+    - Yield another valid handle for this task, as in the old
+      protocol. Even a hook catching ``RuntimeError`` must not
+      hide this mistake or let ``unexpected()`` run.
+
+    - Check that the generator saw the validation error, ran its
       finalizer and left ``TaskMngr.handles`` empty.
 
     '''
@@ -1690,14 +1827,15 @@ def test_reject_invalid_handle() -> None:
     @acm
     async def invalid(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[str]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[Handle]:
         '''
-        Supply an invalid public handle at the runtime boundary.
+        Try to replace a valid handle inside the hook.
 
         '''
         try:
-            yield 'not a handle'
+            yield TaskHandle(lowlevel_task=handle.lowlevel_task)
         except RuntimeError as exc:
             suppressed.append(exc)
         finally:
@@ -1708,7 +1846,7 @@ def test_reject_invalid_handle() -> None:
         Fail if the hook was accepted.
 
         '''
-        pytest.fail(reason='ran a child without a TaskHandle')
+        pytest.fail(reason='ran a child after replacing its handle')
 
     async def main() -> None:
         '''
@@ -1720,7 +1858,7 @@ def test_reject_invalid_handle() -> None:
             caught: pytest.ExceptionInfo[RuntimeError]
             with pytest.raises(
                 expected_exception=RuntimeError,
-                match='str.*TaskHandle',
+                match='supervisor.*TaskHandle.*None',
             ) as caught:
                 await tm.start_soon(
                     async_fn=unexpected,
@@ -1863,16 +2001,16 @@ def test_supervisor_scope_cancellation() -> None:
     @acm
     async def supervise(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Handle]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
         Expire only the work inside this supervisor's scope.
 
         '''
-        handle: Handle = TaskHandle(lowlevel_task=current_task())
         scope: CancelScope
         with trio.move_on_after(seconds=0) as scope:
-            yield handle
+            yield
 
         assert scope.cancelled_caught
         assert isinstance(handle.maybe_error, trio.Cancelled)
@@ -1927,17 +2065,18 @@ def test_supervisor_timeout(ready: bool) -> None:
     @acm
     async def supervise(
         *,
-        nursery: Nursery,
-    ) -> AsyncGenerator[Handle]:
+        tm: TaskMngr,
+        handle: Handle,
+    ) -> AsyncGenerator[None]:
         '''
         Require cancellation to pass through the deadline scope.
 
         '''
-        handle: Handle = TaskHandle(lowlevel_task=current_task())
         with trio.fail_after(seconds=0):
             try:
-                yield handle
+                yield
             except trio.Cancelled as exc:
+                assert handle.has_started is ready
                 assert handle.maybe_error is exc
                 raise
 
@@ -2027,14 +2166,15 @@ def test_cancel_acknowledgement(out_of_band: bool) -> None:
         @acm
         async def supervise(
             *,
-            nursery: Nursery,
-        ) -> AsyncGenerator[Handle]:
+            tm: TaskMngr,
+            handle: Handle,
+        ) -> AsyncGenerator[None]:
             '''
             Keep the outer scope active across the child's wait.
 
             '''
             with outer:
-                yield TaskHandle(lowlevel_task=current_task())
+                yield
 
         tm: TaskMngr
         async with open_taskman(supervisor=supervise) as tm:
@@ -2095,19 +2235,22 @@ def test_async_supervisor_lifetime() -> None:
         @acm
         async def supervise(
             *,
-            nursery: Nursery,
-        ) -> AsyncGenerator[Handle]:
+            tm: TaskMngr,
+            handle: Handle,
+        ) -> AsyncGenerator[None]:
             '''
             Await both gates in the child, outside its private scope.
 
             '''
-            task: Task = current_task()
+            assert handle.lowlevel_task is current_task()
+            started_on_entry: bool = handle.has_started
+            assert not started_on_entry
             entering.set()
             await setup.wait()
-            handle: Handle = TaskHandle(lowlevel_task=task)
-            yield handle
+            yield
             assert handle.lowlevel_task is current_task()
-            assert task.parent_nursery is nursery
+            assert handle.has_started
+            assert tm.handles == (handle,)
             assert handle.cancelled_caught
             assert isinstance(handle.maybe_error, trio.Cancelled)
             leaving.set()
@@ -2121,6 +2264,7 @@ def test_async_supervisor_lifetime() -> None:
             await entering.wait()
             await wait_all_tasks_blocked()
             assert not launched.is_set()
+            assert not tm.handles
             setup.set()
             await leaving.wait()
             await wait_all_tasks_blocked()
