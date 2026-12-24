@@ -44,6 +44,7 @@ from ._subproc import (
 from ._tn import (
     maybe_open_nursery as maybe_open_nursery,
 )
+from ._thunk import Thunk as Thunk
 from ._taskman import (
     TaskCancelled as TaskCancelled,
     TaskHandle as TaskHandle,
