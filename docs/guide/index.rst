@@ -19,6 +19,8 @@ order,
   msg streams between actors.
 - :doc:`cancellation` — supervision, error
   boxing + propagation, teardown discipline.
+- :doc:`taskman` — launch, debug and cancel individual
+  Trio tasks with per-child failure handling.
 - :doc:`debugging` — the multi-process native
   REPL debugger; our flagship DX feature B)
 - :doc:`discovery` — the registrar, finding
@@ -43,6 +45,7 @@ order,
    context
    streaming
    cancellation
+   taskman
    debugging
    discovery
    clustering

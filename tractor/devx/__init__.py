@@ -24,6 +24,7 @@ from .debug import (
     maybe_wait_for_debugger as maybe_wait_for_debugger,
     acquire_debug_lock as acquire_debug_lock,
     breakpoint as breakpoint,
+    debug_on_task_error as debug_on_task_error,
     pause as pause,
     pause_from_sync as pause_from_sync,
     sigint_shield as sigint_shield,

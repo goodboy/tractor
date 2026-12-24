@@ -9,6 +9,132 @@ them works in a single-process program too; import via
 
 .. currentmodule:: tractor.trionics
 
+Managing local tasks
+--------------------
+
+Start with :doc:`/guide/taskman` for worked examples. Use
+:func:`open_taskman` rather than constructing a :class:`TaskMngr`
+directly. Both launchers are asynchronous.
+
+.. py:function:: open_taskman(task_handler=one_cancels_all, *, task_handle_factory=TaskHandle, strict_exception_groups=None)
+
+   Async context manager yielding a :class:`TaskMngr`. Passes
+   ``strict_exception_groups`` through to ``trio.open_nursery``.
+   Normal exit waits for all children, including those whose
+   siblings failed under :func:`one_cancels_one`.
+
+.. py:class:: TaskMngr
+
+   ``task_handler`` sets the default policy. For either launcher,
+   omitting ``task_handler`` or passing ``None`` inherits it.
+   ``task_handle_factory`` applies to *all* launches.
+
+   Both methods forward child arguments and validate the call before
+   handler setup. ``name`` names the Trio task. Omit a colliding
+   option to keep a child's default or bind the child's input with
+   ``functools.partial``. Explicit ``None`` still counts as supplying
+   an option. ``supervisor`` is ordinary child data.
+
+   .. method:: start(async_fn, *args, name=..., task_handler=..., **kwargs)
+      :async:
+
+      Return ``(handle, start_value)`` when the child signals
+      readiness. Trio supplies ``task_status``. Startup errors reach
+      the caller even when the handler catches them.
+
+   .. method:: start_soon(async_fn, *args, name=..., task_handler=..., **kwargs)
+      :async:
+
+      Return a handle after handler setup. The manager doesn't pass
+      its ``task_status`` to the child. The child may already have
+      exited by the time the caller resumes.
+
+   .. attribute:: handles
+
+      Tuple of registered handles in order of successful handler
+      setup. A failed setup leaves no entry; a failed child startup
+      does. The manager retains outcomes and tracebacks for its
+      lifetime, even after a join.
+
+   .. attribute:: cancel_scope
+
+      The underlying nursery's shared ``trio.CancelScope``.
+
+One execution
+~~~~~~~~~~~~~
+
+.. py:class:: TaskHandle(lowlevel_task, start_value=Unresolved)
+
+   One Trio execution, not a reusable call. The handler, manager
+   and launcher all use the same handle. Launching the callable
+   again never changes this handle's task, scope or outcome.
+
+   .. attribute:: lowlevel_task
+
+      The concrete ``trio.lowlevel.Task`` for this execution.
+
+   .. attribute:: start_value
+
+      The second item returned by :meth:`TaskMngr.start`.
+      :meth:`TaskMngr.start_soon` leaves this :data:`Unresolved`.
+
+   .. autoproperty:: TaskHandle.has_started
+
+   .. autoproperty:: TaskHandle.has_outcome
+
+   .. autoproperty:: TaskHandle.maybe_outcome
+
+   .. autoproperty:: TaskHandle.maybe_result
+
+   .. autoproperty:: TaskHandle.maybe_error
+
+   .. autoproperty:: TaskHandle.cancel_called
+
+   .. autoproperty:: TaskHandle.cancelled_caught
+
+   .. automethod:: TaskHandle.cancel_nowait
+
+   .. automethod:: TaskHandle.cancel
+
+   .. automethod:: TaskHandle.join
+
+   .. automethod:: TaskHandle.wait_for_outcome
+
+   .. automethod:: TaskHandle.wait_for_result
+
+.. data:: Unresolved
+
+   Sentinel for an unavailable value. Test by identity, not truth
+   value. Use :attr:`TaskHandle.has_outcome` to distinguish a child
+   returning this very sentinel from a child still running.
+
+.. autoexception:: TaskCancelled
+
+Handlers and factories
+~~~~~~~~~~~~~~~~~~~~~~
+
+The ``_Handle`` annotation below means ``TaskHandle[object]``:
+handlers and factories work across child result types.
+
+.. autoclass:: TaskHandleFactory
+   :members: __call__
+
+.. autoclass:: TaskHandler
+   :members: __call__
+
+.. autofunction:: one_cancels_all
+
+.. autofunction:: one_cancels_one
+
+See also :data:`tractor.devx.debug_on_task_error` for opt-in
+post-mortem debugging in the child.
+
+Reusable calls
+~~~~~~~~~~~~~~
+
+.. autoclass:: Thunk(func, /, *args, **kwargs)
+   :members: rebind
+
 Context-manager helpers
 -----------------------
 

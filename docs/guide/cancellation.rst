@@ -77,9 +77,9 @@ What's going on here?
 - ``trio.run(main)`` sees that same ``RemoteActorError`` in the
   parent-most process — propagation is end-to-end or bust.
 
-This one-cancels-all style is currently the *only* supervision
-strategy offered (it's the one ``trio`` gives you); more
-`erlang strategies`_ are roadmap, see the bottom of this page.
+Actor nurseries currently offer only one-cancels-all supervision;
+more `erlang strategies`_ are on the roadmap below. For independent
+failure handling of local Trio tasks, see :doc:`taskman`.
 
 The boxed-error bestiary
 ------------------------

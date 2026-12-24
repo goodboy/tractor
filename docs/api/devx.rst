@@ -34,10 +34,22 @@ Pausing and post-mortems
    — use :func:`tractor.pause` (async) or
    :func:`tractor.pause_from_sync` in new code.
 
+.. currentmodule:: tractor.devx
+
+Debugging a managed Trio task
+-----------------------------
+
+.. data:: debug_on_task_error
+   :type: tractor.trionics.TaskHandler
+
+   Pass as ``task_handler=`` to :func:`tractor.trionics.open_taskman`
+   or either launcher. Run ``pdbp.xpm()`` in plain Trio; inside an
+   actor defer to its debug mode and coordinated terminal lock.
+   Like :func:`tractor.trionics.one_cancels_one`, isolate ordinary
+   failures after startup only. See :doc:`/guide/taskman`.
+
 Crash handling for CLIs and sync entrypoints
 --------------------------------------------
-
-.. currentmodule:: tractor.devx
 
 .. autofunction:: open_crash_handler
 
