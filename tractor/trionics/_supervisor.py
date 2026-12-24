@@ -1069,39 +1069,3 @@ async def open_taskman(
             task_handler=task_handler,
             task_handle_factory=task_handle_factory,
         )
-
-
-if __name__ == '__main__':
-    from tractor.log import get_console_log
-    get_console_log(level='info')
-
-    async def ensure_cancelled() -> None:
-        '''
-        Turn individual cancellation into a debuggable failure.
-
-        '''
-        try:
-            await trio.sleep_forever()
-        except trio.Cancelled:
-            raise AssertionError('Only this task should crash')
-
-    async def main() -> None:
-        '''
-        Enter post-mortem debugging in the cancelled child.
-
-        '''
-        tm: TaskMngr
-        async with open_taskman(
-            task_handler=functools.partial(
-                one_cancels_one,
-                debug_mode=True,
-            ),
-        ) as tm:
-            # Extra task we want to engage in debugger post mortem.
-            handle: TaskHandle[None] = await tm.start_soon(
-                async_fn=ensure_cancelled,
-            )
-            handle.cancel_nowait()
-            await handle.join()
-
-    trio.run(async_fn=main)
