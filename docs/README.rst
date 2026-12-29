@@ -56,7 +56,11 @@ Features
   - task fan-out `broadcasting`_,
   - multi-task-single-resource-caching and fan-out-to-multi
     ``__aenter__()`` APIs for ``@acm`` functions,
-  - (WIP) a ``TaskMngr``: one-cancels-one style nursery supervisor.
+  - `managing individual Trio tasks`_ with ``open_taskman()``:
+    choose a failure handler per child, cancel one task or wait for
+    its result.
+
+.. _managing individual Trio tasks: https://goodboy.github.io/tractor/guide/taskman.html
 
 
 Status of `main` / infra

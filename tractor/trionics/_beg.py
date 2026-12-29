@@ -164,6 +164,36 @@ async def collapse_eg(
         raise # beg
 
 
+def _non_cancel_failure(exc: BaseException) -> BaseException|None:
+    '''
+    Separate failures from Trio cancellation before crossing scopes.
+
+    - Return ``None`` for a bare cancellation or a group containing
+      only cancellations. Preserve the original exception when no
+      cancellation is present.
+
+    - Keep cleanup failures in their original group structure.
+      ``get_collapsed_eg()`` removes singleton nesting, not leaves
+      of a particular type.
+
+    '''
+    if isinstance(exc, trio.Cancelled):
+        return None
+
+    if (
+        isinstance(exc, BaseExceptionGroup)
+        and
+        not isinstance(exc, ExceptionGroup)
+    ):
+        cancelled: BaseExceptionGroup|None
+        failures: BaseExceptionGroup|None
+        cancelled, failures = exc.split(trio.Cancelled)
+        if cancelled is not None:
+            return failures
+
+    return exc
+
+
 def is_multi_cancelled(
     beg: BaseException|BaseExceptionGroup,
 
