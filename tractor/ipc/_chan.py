@@ -187,14 +187,22 @@ class Channel:
     async def from_addr(
         cls,
         addr: UnwrappedAddress|Address|TunnelledAddress,
-        **kwargs
+        **kwargs,
     ) -> Channel:
+        '''
+        Connect a channel to the address's IPC transport.
 
+        A tunnel annotation describes an already configured route;
+        ``Channel.from_addr()`` opens only the overlay connection.
+
+        '''
         if not is_wrapped_addr(addr):
             addr = wrap_address(addr)
 
+        # `transport_from_addr()` dispatches on the exact address
+        # type; `TunnelledAddress` has no transport registration.
         transport_addr: Address = strip_tunnels(addr)
-        transport_cls = transport_from_addr(transport_addr)
+        transport_cls = transport_from_addr(addr=transport_addr)
         transport = await transport_cls.connect_to(
             transport_addr,
             **kwargs,

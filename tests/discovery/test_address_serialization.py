@@ -8,7 +8,10 @@ from types import SimpleNamespace
 import pytest
 import trio
 
-from tractor.discovery._addr import wrap_address
+from tractor.discovery._addr import (
+    TaggedTCPAddress,
+    wrap_address,
+)
 from tractor.discovery._registry import Registrar
 from tractor.ipc._tcp import TCPAddress
 from tractor.ipc._uds import UDSAddress
@@ -123,12 +126,13 @@ def test_registrar_stores_canonical_addresses(
     '''
     Normalize registrar entries before stale-address eviction.
 
-    During the tagged-address migration an older actor can register
-    an untagged address before a newer actor reuses that endpoint with
-    its canonical tag. Store the first declaration canonically, then
-    register the tagged spelling under another uid. The old uid must
-    be evicted and the registry must retain exactly one canonical
-    address for the replacement actor.
+    - Failure: comparing the input tuple directly left the first
+      actor in ``Registrar._registry`` when a second actor registered
+      the same endpoint with a different spelling.
+
+    - Proof: check canonical storage after registering the legacy
+      declaration, then register the tagged spelling under another
+      UID. Only the replacement UID and canonical address remain.
 
     '''
     registrar = SimpleNamespace(
@@ -157,6 +161,52 @@ def test_registrar_stores_canonical_addresses(
     assert registrar._registry == {
         new_uid: [canonical],
     }
+
+
+def test_registrar_rejects_unbound_tcp_address():
+    '''
+    Reject TCP port zero before publishing an actor's address.
+
+    - Failure: registering a bind request before the OS assigned a
+      port could enter a debugger instead of reporting bad input.
+
+    - Proof: register a port-zero address with a pending waiter.
+      Verify the error names the actor and address, and that the
+      registrar neither stores the address nor wakes the waiter.
+
+    '''
+    name: str = 'service'
+    uid: tuple[str, str] = (name, 'service-uid')
+    addr: TaggedTCPAddress = ('tcp', '127.0.0.1', 0)
+
+    async def register_unbound() -> None:
+        '''
+        Check registrar state before and after the rejected call.
+
+        '''
+        waiter: trio.Event = trio.Event()
+        registrar: SimpleNamespace = SimpleNamespace(
+            _registry={},
+            _waiters={name: [waiter]},
+        )
+        with pytest.raises(
+            ValueError,
+            match=r'Registrar\.register_actor\(\) refused',
+        ) as raised:
+            await Registrar.register_actor(
+                registrar,
+                uid=uid,
+                addr=addr,
+            )
+
+        error: str = str(raised.value)
+        assert repr(uid) in error
+        assert repr(addr) in error
+        assert registrar._registry == {}
+        assert registrar._waiters == {name: [waiter]}
+        assert not waiter.is_set()
+
+    trio.run(register_unbound)
 
 
 @pytest.mark.parametrize('container', [tuple, list])

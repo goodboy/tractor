@@ -255,33 +255,63 @@ def test_default_ipc_server_addr_is_wrapped(
     '''
     Wrap the default listener declaration before endpoint startup.
 
-    Tagged address emission changed `default_lo_addrs()` from legacy
-    socket pairs to protocol-tagged tuples. The no-argument
-    `Server.listen_on()` path passed that tuple directly to
-    `_serve_ipc_eps()`, where endpoint reflection requires a concrete
-    `Address`. Supply a collision-free default declaration, omit
-    `accept_addrs`, and prove listener startup receives the same
-    wrapped address type for both transport backends.
+    - Failure: omitting ``accept_addrs`` sent the default tuple to
+      ``_serve_ipc_eps()``, where listener lookup needs a concrete
+      transport address type.
+
+    - Proof: substitute a test default and omit ``accept_addrs``.
+      Prefer a unique UDS path and let the OS choose the TCP port.
+      ``Server.listen_on()`` must publish an endpoint of the right
+      address type, with the requested Unix path or a nonzero port
+      on the requested TCP host.
 
     '''
-    default_addr: tuple = get_rando_addr(
-        tpt_proto=_tpt_proto,
-    )
+    default_addr: _addr.UnwrappedAddress
+    match _tpt_proto:
+        case 'tcp':
+            default_addr = ('tcp', '127.0.0.1', 0)
+
+        case 'uds':
+            uds_decl: tuple[str, str|int] = get_rando_addr(
+                tpt_proto=_tpt_proto,
+            )
+            default_addr = _addr.wrap_address(uds_decl).unwrap()
+
+        case _:
+            raise AssertionError(
+                f'Unexpected transport: {_tpt_proto!r}'
+            )
+
     monkeypatch.setattr(
         _addr,
         'default_lo_addrs',
         lambda _transports: [default_addr],
     )
 
-    async def main():
-        async with ipc._server.open_ipc_server() as server:
-            eps = await server.listen_on()
-            assert len(eps) == 1
+    async def main() -> None:
+        server: _server.Server
+        async with _server.open_ipc_server() as server:
+            endpoints: list[_server.Endpoint] = (
+                await server.listen_on()
+            )
+            assert len(endpoints) == 1
 
-            endpoint = eps[0]
-            expected_addr = _addr.wrap_address(default_addr)
-            assert type(endpoint.addr) is type(expected_addr)
-            assert endpoint.addr.unwrap() == expected_addr.unwrap()
+            bound_addr: _addr.Address = endpoints[0].addr
+            expected_addr: _addr.Address = _addr.wrap_address(
+                default_addr,
+            )
+            assert type(bound_addr) is type(expected_addr)
+            match bound_addr.unwrap():
+                case (
+                    'tcp',
+                    str() as host,
+                    int() as port,
+                ):
+                    assert host == expected_addr.bindspace
+                    assert port > 0
+
+                case _:
+                    assert bound_addr.unwrap() == default_addr
 
             server._parent_tn.cancel_scope.cancel()
 

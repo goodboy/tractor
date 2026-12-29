@@ -47,23 +47,9 @@ We avoid `inner`/`outer` deliberately: in a *call* stack "inner"
 reads as higher-up and later-called, whereas here the
 encapsulated addr is bound *first* and sits deeper in the maddr.
 
-XXX XXX READ THIS BEFORE USING XXX XXX
---------------------------------------
-A `TunnelledAddress` **must be unwrapped to `.overlay` before it
-reaches `Endpoint`**. `Endpoint.start_listener()` resolves its
-listener fns by `inspect.getmodule(self.addr)`, so a wrapper
-would resolve to *this* module rather than the transport's and
-silently fail to find `start_listener()`.
-
-If a wrapper reaches `Endpoint`, its backend lookup resolves this
-module instead of the overlay transport module:
-
-    tpt_mod = inspect.getmodule(self.addr)
-    await tpt_mod.start_listener(addr=self.addr)
-
-This module intentionally does not impersonate that transport API.
-Unwrap at the parse or bindspace boundary; see `.overlay` and
-`strip_tunnels()`.
+`TunnelledAddress` is a declaration, not a transport backend.
+Keep the wrapper while parsing or selecting a bindspace; use
+`strip_tunnels()` before looking up the IPC listener or dialer.
 
 '''
 from __future__ import annotations

@@ -31,9 +31,9 @@ from tractor.discovery import (
 async def verify_wg_key(
     addr: TunnelledAddress,
     role: Literal['local', 'peer'],
-    iface: str | None = None,
+    iface: str|None = None,
     timeout: float = 5,
-    inspection: str | None = None,
+    inspection: str|None = None,
 ) -> bool:
     '''
     Verify the declared key in the role required on this host.
@@ -50,7 +50,10 @@ async def verify_wg_key(
     `tractor.discovery.parse_maddr()` calls this probe.
 
     ?TODO, per plan-03 layer B, swap this body for `pyroute2`
-    while retaining the explicit verification boundary.
+    while retaining the explicit verification boundary. `setns(2)`
+    is per-thread: a `trio.to_thread` worker does not inherit the
+    caller's namespace switch. Pass the target namespace to the
+    inspection operation explicitly.
 
     '''
     spec = addr.tunnel

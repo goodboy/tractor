@@ -103,7 +103,7 @@ LegacyUnwrappedAddress: TypeAlias = (
 )
 UnwrappedAddress = TaggedAddress
 # ?TODO? should we also include another 2 fields from our `Aid` msg
-# such that we include the runtime `Actor.uid` of `.name` and `.uuid`?
+# such that we include `Actor.uid` (`.name` and `.uuid`)?
 # - would ensure uniqueness across entire net?
 # - allows for easier runtime-level filtering of "actors by service
 #   name"
@@ -233,7 +233,7 @@ def get_address_cls(name: str) -> Type[Address]:
         )
 
 
-def is_wrapped_addr(addr: any) -> bool:
+def is_wrapped_addr(addr: object) -> bool:
     # XXX NOTE, a `TunnelledAddress` is genuinely "wrapped" but is
     # deliberately NOT in `_address_types`: it has no
     # `MsgTransport` of its own (a tunnel is transparent to
@@ -262,22 +262,29 @@ def wrap_address(
         |TaggedUDSAlias
         |LegacyUnwrappedAddress
         |list[str|int]
+        |list[None]
         |str
         |Address
         |TunnelledAddress
+        |None
     ),
 ) -> Address|TunnelledAddress:
     '''
-    Wrap an `UnwrappedAddress` as an `Address`-type based
-    on matching builtin python data-structures which we adhoc
-    use for each.
+    Normalize a declaration to an IPC address or tunnel wrapper.
 
-    XXX NOTE, careful care must be placed to ensure
-    `UnwrappedAddress` cases are **definitely unique** otherwise the
-    wrong transport backend may be loaded and will break many
-    low-level things in our runtime in a not-fun-to-debug way!
+    - Return an existing ``Address`` or ``TunnelledAddress`` as-is.
 
-    XD
+    - Decode canonical tagged tuples and their msgpack list forms.
+      Recognized tags take precedence over legacy socket pairs.
+
+    - Infer the transport for an untagged pair, or delegate a
+      slash-prefixed string to ``parse_maddr()``.
+
+    - Use the default transport address for the unset root mailbox
+      sentinels (``None`` and ``[None, None]``).
+
+    Keep tagged matches ahead of shape-based matches; a tagged Unix
+    address and an untagged UDS pair both contain two strings.
 
     '''
     if is_wrapped_addr(addr):
@@ -353,13 +360,16 @@ def wrap_address(
 
 def default_lo_addrs(
     transports: list[str],
-) -> list[Type[Address]]:
+) -> list[UnwrappedAddress]:
     '''
-    Return the default, host-singleton, registry address
-    for an input transport key set.
+    Return canonical tuples for the host's default registrar.
+
+    Results follow the order of ``transports``. Raise
+    ``NotImplementedError`` for a transport unavailable on this host.
 
     '''
     lo_addrs: list[UnwrappedAddress] = []
+    transport: str
     for transport in transports:
         try:
             lo_addrs.append(_default_lo_addrs[transport])

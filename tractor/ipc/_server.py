@@ -970,14 +970,20 @@ class Server(Struct):
         self,
         *,
         accept_addrs: list[
-            UnwrappedAddress|Address|TunnelledAddress
+            UnwrappedAddress
+            |Address
+            |TunnelledAddress
         ]|None = None,
         stream_handler_nursery: Nursery|None = None,
     ) -> list[Endpoint]:
         '''
-        Start `SocketListeners` (i.e. bind and call `socket.listen()`)
-        for all IPC-transport-protocol specific `Address`-types
-        in `accept_addrs`.
+        Bind IPC listeners and return their ``Endpoint`` objects.
+
+        - If ``accept_addrs`` is omitted, wrap the default loopback
+          declaration for the runtime's default transport.
+
+        - Start the listener task in ``Server._parent_tn`` and wait
+          for it to publish the bound endpoints.
 
         '''
         from ..discovery._addr import (
@@ -989,10 +995,17 @@ class Server(Struct):
                 _state._def_tpt_proto
             ])
 
-        accept_addrs = [
-            wrap_address(addr)
-            for addr in accept_addrs
-        ]
+        listen_addrs: list[
+            Address
+            |TunnelledAddress
+        ] = []
+        addr: (
+            UnwrappedAddress
+            |Address
+            |TunnelledAddress
+        )
+        for addr in accept_addrs:
+            listen_addrs.append(wrap_address(addr))
 
         if self._shutdown is None:
             self._shutdown = trio.Event()
@@ -1005,7 +1018,7 @@ class Server(Struct):
 
         log.runtime(
             f'Binding endpoints\n'
-            f'{ppfmt(accept_addrs)}\n'
+            f'{ppfmt(listen_addrs)}\n'
         )
         eps: list[Endpoint] = await self._parent_tn.start(
             partial(
@@ -1016,7 +1029,7 @@ class Server(Struct):
                     or
                     self._stream_handler_tn
                 ),
-                listen_addrs=accept_addrs,
+                listen_addrs=listen_addrs,
             )
         )
         self._endpoints.extend(eps)
@@ -1057,17 +1070,18 @@ async def _serve_ipc_eps(
     listen_addrs: list[Address|TunnelledAddress],
 
     task_status: TaskStatus[
-        Nursery,
+        list[Endpoint],
     ] = trio.TASK_STATUS_IGNORED,
 ) -> None:
     '''
-    Start IPC transport server(s) for the actor, begin
-    listening/accepting new `trio.SocketStream` connections
-    from peer actors via a `SocketListener`.
+    Run the actor's IPC listeners in ``Server._parent_tn``.
 
-    This will cause an actor to continue living (and thus
-    blocking at the process/OS-thread level) until
-    `.cancel_server()` is called.
+    - Publish the bound ``Endpoint`` list to ``Server.listen_on()``
+      after ``trio.serve_listeners()`` signals readiness.
+
+    - Keep the listeners alive until the server shuts down. Accepted
+      connections use ``stream_handler_tn`` and can outlive the
+      listener tasks.
 
     '''
     from ..discovery._tunnel import strip_tunnels
@@ -1080,7 +1094,10 @@ async def _serve_ipc_eps(
             # XXX NOTE, required to call `serve_listeners()` below.
             # ?TODO, maybe just pass `list(eps.values()` tho?
             listeners: list[trio.abc.Listener] = []
+            declared_addr: Address|TunnelledAddress
             for declared_addr in listen_addrs:
+                # `Endpoint.start_listener()` looks up the backend
+                # in the module that declares `Endpoint.addr`'s type.
                 addr: Address = strip_tunnels(declared_addr)
                 ep = Endpoint(
                     addr=addr,

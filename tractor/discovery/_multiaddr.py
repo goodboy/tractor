@@ -87,7 +87,13 @@ def mk_maddr(
 
     match proto_key:
         case 'tcp':
-            _, host, port = addr.unwrap()
+            host: str
+            port: int
+            (
+                _,
+                host,
+                port,
+            ) = addr.unwrap()
             ip = ipaddress.ip_address(host)
             net_proto: str = (
                 'ip4' if ip.version == 4
@@ -113,9 +119,11 @@ def parse_maddr(
     maddr_str: str,
 ) -> 'Address|TunnelledAddress':
     '''
-    Parse a multiaddr string into a tractor `Address`.
+    Parse a multiaddr string into an address or tunnel declaration.
 
-    Inverse of `mk_maddr()`.
+    TCP and Unix values produce concrete transport addresses. A
+    WireGuard stack produces a ``TunnelledAddress``; parsing does not
+    configure the tunnel.
 
     '''
     # lazy imports to avoid circular deps
@@ -169,12 +177,16 @@ def parse_maddr(
 
 # type aliases for service-endpoint config tables
 #
-# input table: actor/service name -> list of maddr strings
-# or raw unwrapped-address tuples (as accepted by
-# `wrap_address()`).
-EndpointsTable = dict[
-    str,                    # actor/service name
-    list[str|tuple],        # maddr strs or UnwrappedAddress
+# input table: actor/service name -> address declarations.
+type EndpointsTable = dict[
+    str,
+    list[
+        str
+        |tuple
+        |list[str|int]
+        |Address
+        |TunnelledAddress
+    ],
 ]
 
 # output table: actor/service name -> list of wrapped address
@@ -200,14 +212,16 @@ def parse_endpoints(
     - UDS multiaddr strings using the **multiaddr spec
       name** ``/unix/...`` (NOT the tractor-internal
       ``/uds/`` proto_key)
-    - raw unwrapped tuples: ``('127.0.0.1', 1616)``
-    - pre-wrapped `Address` objects (passed through)
-    - `wg` maddrs, returned as `TunnelledAddress` wrappers which
-      must be peeled at the eventual bind/dial boundary
 
-    Returns a new `dict` with the same keys, where each
-    value list contains the corresponding `Address`
-    instances.
+    - Tagged or legacy socket declarations as tuples or lists.
+
+    - Already wrapped ``Address`` and ``TunnelledAddress`` objects.
+
+    - ``wg`` multiaddrs, parsed as ``TunnelledAddress`` wrappers.
+
+    Return wrapped declarations under the original service names and
+    in the original list order. Dispatch on the concrete overlay only
+    at the listener or dial boundary.
 
     Raises `ValueError` for unsupported multiaddr
     protocols (e.g. ``/udp/``).

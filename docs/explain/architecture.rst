@@ -111,7 +111,9 @@ Address declarations and serialized values have distinct spellings:
   ``(<filedir>, <filename>)`` path-pair for uds;
 - *canonical serialized values*: protocol-tagged tuples emitted by
   address objects — ``('tcp', '127.0.0.1', 1616)`` and
-  ``('unix', <path>)``;
+  ``('unix', <path>)``. A Unix socket binds to one filesystem path,
+  so the tagged form carries the full path rather than separate
+  directory and filename fields; TCP needs both a host and a port;
 - *wrapped*: the internal ``TCPAddress``/``UDSAddress`` struct
   types (plus libp2p-style multiaddr helpers over in
   ``tractor.discovery``).
