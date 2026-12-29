@@ -33,37 +33,8 @@ from typing import (
 
 import trio
 
-# from ._beg import (
-#     collapse_eg,
-# )
-
 if TYPE_CHECKING:
     from tractor import ActorNursery
-
-
-# ??TODO? is this even a good idea??
-# it's an extra LoC to stack `collapse_eg()` vs.
-# a new/foreign/bad-std-named very thing wrapper..?
-# -[ ] is there a better/simpler name?
-# @acm
-# async def open_loose_tn() -> trio.Nursery:
-#     '''
-#     Implements the equivalent of the old style loose eg raising
-#     task-nursery from `trio<=0.25.0` ,
-
-#     .. code-block:: python
-
-#         async with trio.open_nursery(
-#             strict_exception_groups=False,
-#         ) as tn:
-#             ...
-
-#     '''
-#     async with (
-#         collapse_eg(),
-#         trio.open_nursery() as tn,
-#     ):
-#         yield tn
 
 
 @acm
@@ -71,7 +42,6 @@ async def maybe_open_nursery(
     nursery: trio.Nursery|ActorNursery|None = None,
     shield: bool = False,
     lib: ModuleType = trio,
-    loose: bool = False,
 
     # The keyword arguments depend on `lib.open_nursery()`.
     **kwargs: object,
