@@ -21,6 +21,7 @@ from __future__ import annotations
 import ipaddress
 from types import GenericAlias
 from typing import (
+    Any,
     ClassVar,
     Literal,
     TYPE_CHECKING,
@@ -48,10 +49,11 @@ if TYPE_CHECKING:
     # ONLY type-annots, the eager import costs
     # `import tractor` wall-time (gh #470).
     from multiaddr import Multiaddr
-    from tractor.discovery._addr import (
-        LegacyTCPAddress,
-        TaggedTCPAddress,
-    )
+    from tractor.discovery._addr import TaggedTCPAddress
+else:
+    # Keep runtime hints resolvable without importing `multiaddr`.
+    Multiaddr = Any
+    TaggedTCPAddress = Any
 
 
 log = get_logger()
@@ -121,7 +123,7 @@ class TCPAddress(
         cls,
         addr: (
             TaggedTCPAddress
-            |LegacyTCPAddress
+            |tuple[str, int]
             |tuple[str, int, int, int]
             |list[str|int]
         ),

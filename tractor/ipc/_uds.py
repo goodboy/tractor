@@ -44,6 +44,7 @@ except ImportError:
 import struct
 from types import GenericAlias
 from typing import (
+    Any,
     Literal,
     Type,
     TYPE_CHECKING,
@@ -80,6 +81,10 @@ if TYPE_CHECKING:
     from multiaddr import Multiaddr
     from tractor.discovery._addr import TaggedUnixAddress
     from tractor.runtime._runtime import Actor
+else:
+    # Keep runtime hints resolvable without importing `multiaddr`.
+    Multiaddr = Any
+    TaggedUnixAddress = Any
 
 
 # Platform-specific credential passing constants

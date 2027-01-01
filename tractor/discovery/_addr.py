@@ -17,6 +17,7 @@ from __future__ import annotations
 from types import GenericAlias
 from uuid import uuid4
 from typing import (
+    Any,
     Protocol,
     ClassVar,
     Literal,
@@ -46,6 +47,10 @@ if TYPE_CHECKING:
         TunnelledAddress,
     )
     from ..runtime._runtime import Actor
+else:
+    # Resolve runtime hints without importing Actor during startup.
+    Actor = Any
+    TunnelledAddress = Any
 
 log = get_logger()
 

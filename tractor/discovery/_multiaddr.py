@@ -27,7 +27,10 @@ Multiaddress support using the upstream `py-multiaddr` lib
 from __future__ import annotations
 import ipaddress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import (
+    Any,
+    TYPE_CHECKING,
+)
 
 if TYPE_CHECKING:
     # NOTE, `multiaddr` is lazy-imported at first use
@@ -41,6 +44,12 @@ if TYPE_CHECKING:
         TaggedUDSAlias,
     )
     from ._tunnel import TunnelledAddress
+else:
+    # `get_type_hints()` evaluates function annotations at runtime.
+    # Keep that working without eager imports or an address cycle.
+    Multiaddr = Any
+    Address = Any
+    TunnelledAddress = Any
 
 # map from tractor-internal `proto_key` identifiers
 # to the standard multiaddr protocol name strings.
