@@ -37,10 +37,19 @@ if TYPE_CHECKING:
     # (in the fns below) to keep it off the eager
     # `import tractor` path (gh #470).
     from multiaddr import Multiaddr
-    from tractor.discovery._addr import Address
+    from ._addr import (
+        Address,
+        LegacyUnwrappedAddress,
+        TaggedAddress,
+        TaggedUDSAlias,
+    )
+    from ._tunnel import TunnelledAddress
 else:
+    # `get_type_hints()` evaluates function annotations at runtime.
+    # Keep that working without eager imports or an address cycle.
     Multiaddr = Any
     Address = Any
+    TunnelledAddress = Any
 
 # map from tractor-internal `proto_key` identifiers
 # to the standard multiaddr protocol name strings.
@@ -57,7 +66,7 @@ _maddr_to_tpt_proto: dict[str, str] = {
 
 
 def mk_maddr(
-    addr: 'Address',
+    addr: Address|TunnelledAddress,
 ) -> Multiaddr:
     '''
     Construct a `Multiaddr` from a tractor `Address` instance,
@@ -66,6 +75,13 @@ def mk_maddr(
 
     '''
     from multiaddr import Multiaddr
+
+    from ._tunnel import (
+        TunnelledAddress,
+        mk_wg_maddr,
+    )
+    if isinstance(addr, TunnelledAddress):
+        return mk_wg_maddr(addr)
 
     proto_key: str = addr.proto_key
     maddr_proto: str|None = _tpt_proto_to_maddr.get(proto_key)
@@ -76,7 +92,13 @@ def mk_maddr(
 
     match proto_key:
         case 'tcp':
-            host, port = addr.unwrap()
+            host: str
+            port: int
+            (
+                _,
+                host,
+                port,
+            ) = addr.unwrap()
             ip = ipaddress.ip_address(host)
             net_proto: str = (
                 'ip4' if ip.version == 4
@@ -87,13 +109,13 @@ def mk_maddr(
             )
 
         case 'uds':
-            filedir, filename = addr.unwrap()
-            filepath = Path(filedir) / filename
+            sockpath: str
+            _, sockpath = addr.unwrap()
             # NOTE, strip any leading `/` to avoid
             # double-slash `/unix//run/..` which the
             # multiaddr parser rejects as "empty
             # protocol path".
-            fpath_str: str = str(filepath).lstrip('/')
+            fpath_str: str = sockpath.lstrip('/')
             return Multiaddr(
                 f'/{maddr_proto}/{fpath_str}'
             )
@@ -101,11 +123,13 @@ def mk_maddr(
 
 def parse_maddr(
     maddr_str: str,
-) -> 'Address':
+) -> Address|TunnelledAddress:
     '''
-    Parse a multiaddr string into a tractor `Address`.
+    Parse a multiaddr string into an address or tunnel declaration.
 
-    Inverse of `mk_maddr()`.
+    TCP and Unix values produce concrete transport addresses. A
+    WireGuard stack produces a ``TunnelledAddress``; parsing does not
+    configure the tunnel.
 
     '''
     # lazy imports to avoid circular deps
@@ -113,7 +137,18 @@ def parse_maddr(
     from tractor.ipc._tcp import TCPAddress
     from tractor.ipc._uds import UDSAddress
 
-    maddr = Multiaddr(maddr_str)
+    try:
+        maddr = Multiaddr(maddr_str)
+    except ValueError:
+        # Diagnose an unavailable WG codec after upstream parsing
+        # fails. Pre-checking the raw string would misclassify valid
+        # values such as `/unix/tmp/wg/service.sock`.
+        if '/wg/' in maddr_str:
+            from ._tunnel import _wg_proto_code
+            _wg_proto_code()
+
+        raise
+
     proto_names: list[str] = [
         p.name for p in maddr.protocols()
     ]
@@ -136,6 +171,10 @@ def parse_maddr(
                 filename=sockpath.name,
             )
 
+        case _ if 'wg' in proto_names:
+            from ._tunnel import parse_wg_maddr
+            return parse_wg_maddr(maddr)
+
         case _:
             raise ValueError(
                 f'Unsupported multiaddr protocol combo: '
@@ -146,19 +185,25 @@ def parse_maddr(
 
 # type aliases for service-endpoint config tables
 #
-# input table: actor/service name -> list of maddr strings
-# or raw unwrapped-address tuples (as accepted by
-# `wrap_address()`).
-EndpointsTable = dict[
-    str,                    # actor/service name
-    list[str|tuple],        # maddr strs or UnwrappedAddress
+# input table: actor/service name -> address declarations.
+type EndpointsTable = dict[
+    str,
+    list[
+        str
+        |TaggedAddress
+        |TaggedUDSAlias
+        |LegacyUnwrappedAddress
+        |list[str|int]
+        |Address
+        |TunnelledAddress
+    ],
 ]
 
-# output table: actor/service name -> list of wrapped
-# `Address` instances ready for transport binding.
-ParsedEndpoints = dict[
-    str,                    # actor/service name
-    list['Address'],
+# output table: actor/service name -> list of wrapped address
+# declarations ready for bindspace handling.
+type ParsedEndpoints = dict[
+    str,  # actor/service name
+    list[Address|TunnelledAddress],
 ]
 
 
@@ -167,7 +212,7 @@ def parse_endpoints(
 ) -> ParsedEndpoints:
     '''
     Parse a service-endpoint config table into wrapped
-    `Address` instances suitable for transport binding.
+    address declarations suitable for bindspace handling.
 
     Each key is an actor/service name and each value is
     a list of addresses in any format accepted by
@@ -177,12 +222,16 @@ def parse_endpoints(
     - UDS multiaddr strings using the **multiaddr spec
       name** ``/unix/...`` (NOT the tractor-internal
       ``/uds/`` proto_key)
-    - raw unwrapped tuples: ``('127.0.0.1', 1616)``
-    - pre-wrapped `Address` objects (passed through)
 
-    Returns a new `dict` with the same keys, where each
-    value list contains the corresponding `Address`
-    instances.
+    - Tagged or legacy socket declarations as tuples or lists.
+
+    - Already wrapped ``Address`` and ``TunnelledAddress`` objects.
+
+    - ``wg`` multiaddrs, parsed as ``TunnelledAddress`` wrappers.
+
+    Return wrapped declarations under the original service names and
+    in the original list order. Dispatch on the concrete overlay only
+    at the listener or dial boundary.
 
     Raises `ValueError` for unsupported multiaddr
     protocols (e.g. ``/udp/``).

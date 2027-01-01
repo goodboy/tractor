@@ -20,6 +20,7 @@ from tractor import (
 from tractor._testing.addr import (
     get_rando_addr,
 )
+from tractor.discovery import _addr
 from tractor._exceptions import TransportClosed
 from tractor.ipc._chan import Channel
 from tractor.ipc import _server
@@ -235,6 +236,84 @@ def test_basic_ipc_server(
 
         # !TODO! actually make a bg-task connection from a client
         # using `ipc._chan._connect_chan()`
+
+    with devx.maybe_open_crash_handler(
+        pdb=debug_mode,
+    ):
+        trio.run(main)
+
+
+@pytest.mark.parametrize(
+    '_tpt_proto',
+    ['uds', 'tcp']
+)
+def test_default_ipc_server_addr_is_wrapped(
+    _tpt_proto: str,
+    debug_mode: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    '''
+    Wrap the default listener declaration before endpoint startup.
+
+    - Failure: omitting ``accept_addrs`` sent the default tuple to
+      ``_serve_ipc_eps()``, where listener lookup needs a concrete
+      transport address type.
+
+    - Proof: substitute a test default and omit ``accept_addrs``.
+      Prefer a unique UDS path and let the OS choose the TCP port.
+      ``Server.listen_on()`` must publish an endpoint of the right
+      address type, with the requested Unix path or a nonzero port
+      on the requested TCP host.
+
+    '''
+    default_addr: _addr.UnwrappedAddress
+    match _tpt_proto:
+        case 'tcp':
+            default_addr = ('tcp', '127.0.0.1', 0)
+
+        case 'uds':
+            uds_decl: tuple[str, str|int] = get_rando_addr(
+                tpt_proto=_tpt_proto,
+            )
+            default_addr = _addr.wrap_address(uds_decl).unwrap()
+
+        case _:
+            raise AssertionError(
+                f'Unexpected transport: {_tpt_proto!r}'
+            )
+
+    monkeypatch.setattr(
+        _addr,
+        'default_lo_addrs',
+        lambda _transports: [default_addr],
+    )
+
+    async def main() -> None:
+        server: _server.Server
+        async with _server.open_ipc_server() as server:
+            endpoints: list[_server.Endpoint] = (
+                await server.listen_on()
+            )
+            assert len(endpoints) == 1
+
+            bound_addr: _addr.Address = endpoints[0].addr
+            expected_addr: _addr.Address = _addr.wrap_address(
+                default_addr,
+            )
+            assert type(bound_addr) is type(expected_addr)
+            match bound_addr.unwrap():
+                case (
+                    'tcp',
+                    str() as host,
+                    int() as port,
+                ):
+                    assert host == expected_addr.bindspace
+                    assert port > 0
+
+                case _:
+                    assert bound_addr.unwrap() == default_addr
+
+            server._parent_tn.cancel_scope.cancel()
 
     with devx.maybe_open_crash_handler(
         pdb=debug_mode,

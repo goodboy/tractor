@@ -14,12 +14,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 from __future__ import annotations
+from types import GenericAlias
 from uuid import uuid4
 from typing import (
     Any,
     Protocol,
     ClassVar,
+    Literal,
     Type,
+    TypeAlias,
     TYPE_CHECKING,
 )
 
@@ -40,9 +43,14 @@ from ..ipc._uds import (
 if TYPE_CHECKING:
     # ONLY type-annots, the eager import costs ~4.5ms
     # of `import tractor` wall-time (gh #470).
+    from ._tunnel import (
+        TunnelledAddress,
+    )
     from ..runtime._runtime import Actor
 else:
+    # Resolve runtime hints without importing Actor during startup.
     Actor = Any
+    TunnelledAddress = Any
 
 log = get_logger()
 
@@ -69,25 +77,44 @@ log = get_logger()
 #    seems like the right name as per,
 #    https://www.geeksforgeeks.org/introduction-to-address-descriptor/
 #
-UnwrappedAddress = (
-    # tcp/udp/uds
-    tuple[
-        str,  # host/domain(tcp), filesys-dir(uds)
-        int|str,  # port/path(uds)
-    ]
-    # ?TODO? should we also include another 2 fields from
-    # our `Aid` msg such that we include the runtime `Actor.uid`
-    # of `.name` and `.uuid`?
-    # - would ensure uniqueness across entire net?
-    # - allows for easier runtime-level filtering of "actors by
-    #   service name"
+TaggedTCPAddress: TypeAlias = tuple[
+    Literal['tcp'],
+    str,
+    int,
+]
+TaggedUnixAddress: TypeAlias = tuple[
+    Literal['unix'],
+    str,
+]
+TaggedUDSAlias: TypeAlias = tuple[
+    Literal['uds'],
+    str,
+]
+TaggedAddress: TypeAlias = (
+    TaggedTCPAddress
+    |TaggedUnixAddress
 )
+
+# Input-only compatibility forms retained for older callers and
+# serialized payloads.
+LegacyTCPAddress: TypeAlias = tuple[str, int]
+LegacyUDSAddress: TypeAlias = tuple[str, str]
+LegacyUnwrappedAddress: TypeAlias = (
+    LegacyTCPAddress
+    |LegacyUDSAddress
+)
+UnwrappedAddress = TaggedAddress
+# ?TODO? should we also include another 2 fields from our `Aid` msg
+# such that we include `Actor.uid` (`.name` and `.uuid`)?
+# - would ensure uniqueness across entire net?
+# - allows for easier runtime-level filtering of "actors by service
+#   name"
 
 
 # TODO, maybe rename to `SocketAddress`?
 class Address(Protocol):
     proto_key: ClassVar[str]
-    unwrapped_type: ClassVar[UnwrappedAddress]
+    unwrapped_type: ClassVar[type|GenericAlias]
 
     # TODO, i feel like an `.is_bound()` is a better thing to
     # support?
@@ -99,7 +126,7 @@ class Address(Protocol):
 
     # TODO, maybe `.netns` is a better name?
     @property
-    def namespace(self) -> tuple[str, int]|None:
+    def namespace(self) -> tuple[str, str|int]|None:
         '''
         The if-available, OS-specific "network namespace" key.
 
@@ -208,8 +235,21 @@ def get_address_cls(name: str) -> Type[Address]:
         )
 
 
-def is_wrapped_addr(addr: any) -> bool:
-    return type(addr) in _address_types.values()
+def is_wrapped_addr(addr: object) -> bool:
+    '''
+    Check for an already wrapped transport address or tunnel.
+
+    ``TunnelledAddress`` counts as wrapped but isn't registered in
+    ``_address_types`` because it has no ``MsgTransport`` of its own.
+
+    '''
+    from ._tunnel import TunnelledAddress
+
+    return (
+        type(addr) in _address_types.values()
+        or
+        isinstance(addr, TunnelledAddress)
+    )
 
 
 def mk_uuid() -> str:
@@ -223,19 +263,34 @@ def mk_uuid() -> str:
 
 
 def wrap_address(
-    addr: UnwrappedAddress|str,
-) -> Address:
+    addr: (
+        TaggedAddress
+        |TaggedUDSAlias
+        |LegacyUnwrappedAddress
+        |list[str|int]
+        |list[None]
+        |str
+        |Address
+        |TunnelledAddress
+        |None
+    ),
+) -> Address|TunnelledAddress:
     '''
-    Wrap an `UnwrappedAddress` as an `Address`-type based
-    on matching builtin python data-structures which we adhoc
-    use for each.
+    Normalize a declaration to an IPC address or tunnel wrapper.
 
-    XXX NOTE, careful care must be placed to ensure
-    `UnwrappedAddress` cases are **definitely unique** otherwise the
-    wrong transport backend may be loaded and will break many
-    low-level things in our runtime in a not-fun-to-debug way!
+    - Return an existing ``Address`` or ``TunnelledAddress`` as-is.
 
-    XD
+    - Decode canonical tagged tuples and their msgpack list forms.
+      Recognized tags take precedence over legacy socket pairs.
+
+    - Infer the transport for an untagged pair, or delegate a
+      slash-prefixed string to ``parse_maddr()``.
+
+    - Use the default transport address for the unset root mailbox
+      sentinels (``None`` and ``[None, None]``).
+
+    Keep tagged matches ahead of shape-based matches; a tagged Unix
+    address and an untagged UDS pair both contain two strings.
 
     '''
     if is_wrapped_addr(addr):
@@ -245,6 +300,20 @@ def wrap_address(
     # if 'sock' in addr[0]:
     #     import pdbp; pdbp.set_trace()
     match addr:
+
+        case (
+            ('tcp', str(), int())
+            |
+            ['tcp', str(), int()]
+        ):
+            return TCPAddress.from_addr(addr)
+
+        case (
+            (('unix' | 'uds'), str())
+            |
+            [('unix' | 'uds'), str()]
+        ):
+            return UDSAddress.from_addr(addr)
 
         # classic network socket-address as tuple/list
         case (
@@ -297,13 +366,16 @@ def wrap_address(
 
 def default_lo_addrs(
     transports: list[str],
-) -> list[Type[Address]]:
+) -> list[UnwrappedAddress]:
     '''
-    Return the default, host-singleton, registry address
-    for an input transport key set.
+    Return canonical tuples for the host's default registrar.
+
+    Results follow the order of ``transports``. Raise
+    ``NotImplementedError`` for a transport unavailable on this host.
 
     '''
     lo_addrs: list[UnwrappedAddress] = []
+    transport: str
     for transport in transports:
         try:
             lo_addrs.append(_default_lo_addrs[transport])

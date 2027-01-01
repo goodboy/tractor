@@ -46,6 +46,10 @@ from tractor.discovery._addr import (
     Address,
     UnwrappedAddress,
 )
+from tractor.discovery._tunnel import (
+    TunnelledAddress,
+    strip_tunnels,
+)
 from tractor.log import get_logger
 from tractor._exceptions import (
     MsgTypeError,
@@ -182,16 +186,30 @@ class Channel:
     @classmethod
     async def from_addr(
         cls,
-        addr: UnwrappedAddress,
-        **kwargs
+        addr: (
+            UnwrappedAddress
+            |Address
+            |TunnelledAddress
+        ),
+        **kwargs,
     ) -> Channel:
+        '''
+        Connect a channel to the address's IPC transport.
 
+        For a ``TunnelledAddress``, dial the final transport socket
+        described by its overlay. The tunnel must already be
+        configured; ``Channel.from_addr()`` does not open it.
+
+        '''
         if not is_wrapped_addr(addr):
-            addr: Address = wrap_address(addr)
+            addr = wrap_address(addr)
 
-        transport_cls = transport_from_addr(addr)
+        # `transport_from_addr()` dispatches on the exact address
+        # type; `TunnelledAddress` has no transport registration.
+        transport_addr: Address = strip_tunnels(addr)
+        transport_cls = transport_from_addr(addr=transport_addr)
         transport = await transport_cls.connect_to(
-            addr,
+            transport_addr,
             **kwargs,
         )
         # XXX, for UDS *no!* since we recv the peer-pid and build out
@@ -551,7 +569,11 @@ class Channel:
 
 @acm
 async def _connect_chan(
-    addr: UnwrappedAddress,
+    addr: (
+        UnwrappedAddress
+        |Address
+        |TunnelledAddress
+    ),
     close_timeout: float|None = None,
 ) -> typing.AsyncGenerator[Channel, None]:
     '''

@@ -31,11 +31,13 @@ import trio
 
 from ..runtime._runtime import Actor
 from ._addr import (
-    UnwrappedAddress,
     Address,
+    LegacyUnwrappedAddress,
+    TaggedUDSAlias,
+    UnwrappedAddress,
     wrap_address,
 )
-from ..devx import debug
+from ._tunnel import TunnelledAddress
 from ..log import get_logger
 
 
@@ -173,43 +175,72 @@ class Registrar(Actor):
     async def register_actor(
         self,
         uid: tuple[str, str],
-        addr: UnwrappedAddress
+        addr: (
+            UnwrappedAddress
+            |LegacyUnwrappedAddress
+            |TaggedUDSAlias
+            |list[str|int]
+        ),
     ) -> None:
-        uid = name, hash = (
-            str(uid[0]),
-            str(uid[1]),
-        )
-        waddr: Address = wrap_address(addr)
-        if not waddr.is_valid:
-            # should never be 0-dynamic-os-alloc
-            await debug.pause()
+        '''
+        Register a canonical address under ``uid``.
 
-        addr_tup: tuple = tuple(addr)
+        - Normalize legacy and IPC list declarations before comparing
+          them with ``Registrar._registry`` entries.
+
+        - Raise ``ValueError`` for an invalid address before changing
+          ``Registrar._registry`` or notifying discovery waiters.
+
+        - Evict another actor's claim to the same address and notify
+          callers waiting in ``Registrar.wait_for_actor()``.
+
+        '''
+        name = str(uid[0])
+        uid = (name, str(uid[1]))
+        wrapped_addr: Address|TunnelledAddress = wrap_address(addr)
+        canonical_addr: UnwrappedAddress = wrapped_addr.unwrap()
+        if not wrapped_addr.is_valid:
+            # Port 0 is valid for binding, not for discovery: the
+            # listener must publish the port assigned by the OS.
+            raise ValueError(
+                f'Registrar.register_actor() refused invalid '
+                f'address {canonical_addr!r} for actor {uid!r}'
+            )
 
         # Evict stale entries: if a *different* uid claims
         # this addr (e.g. after unclean shutdown or
         # actor-restart reusing the same address), remove
         # it from the old uid's addr list.
+        other_uid: tuple[str, str]
+        other_addrs: list[UnwrappedAddress]
         for other_uid, other_addrs in self._registry.items():
             if (
                 other_uid != uid
-                and addr_tup in other_addrs
+                and
+                canonical_addr in other_addrs
             ):
-                other_addrs.remove(addr_tup)
+                other_addrs.remove(canonical_addr)
                 if not other_addrs:
                     del self._registry[other_uid]
+
                 break
 
         # Append to this uid's addr list (avoid duplicates)
-        entry: list = self._registry.setdefault(uid, [])
-        if addr_tup not in entry:
-            entry.append(addr_tup)
+        entry: list[UnwrappedAddress] = self._registry.setdefault(
+            uid,
+            [],
+        )
+        if canonical_addr not in entry:
+            entry.append(canonical_addr)
 
-        # pop and signal all waiter events
-        events = self._waiters.pop(name, [])
-        self._waiters.setdefault(
-            name, []
-        ).append(uid)
+        # Publish the replacement UID before waking the tasks
+        # blocked in `Registrar.wait_for_actor()`.
+        events: list[trio.Event|tuple[str, str]] = self._waiters.pop(
+            name,
+            [],
+        )
+        self._waiters.setdefault(name, []).append(uid)
+        event: trio.Event|tuple[str, str]
         for event in events:
             if isinstance(event, trio.Event):
                 event.set()
@@ -231,22 +262,37 @@ class Registrar(Actor):
 
     async def delete_addr(
         self,
-        addr: tuple[str, int|str]|list[str|int],
+        addr: (
+            UnwrappedAddress
+            |LegacyUnwrappedAddress
+            |TaggedUDSAlias
+            |list[str|int]
+        ),
     ) -> tuple[str, str]|None:
-        # NOTE: `addr` arrives as a `list` over IPC
-        # (msgpack deserializes tuples -> lists) so
-        # coerce to `tuple` for the linear scan.
-        addr = tuple(addr)
+        '''
+        Delete the canonical address from ``Registrar._registry``.
+
+        - Normalize the declaration, including IPC lists.
+
+        - Return the matching actor's UID or ``None`` when not found.
+          Remove the UID entry if its last address was deleted.
+
+        '''
+        wrapped_addr: Address|TunnelledAddress = wrap_address(addr)
+        canonical_addr: UnwrappedAddress = wrapped_addr.unwrap()
         uid: tuple[str, str]|None = None
 
-        for _uid, addrs in self._registry.items():
-            if addr in addrs:
-                addrs.remove(addr)
-                uid = _uid
+        registered_uid: tuple[str, str]
+        addrs: list[UnwrappedAddress]
+        for registered_uid, addrs in self._registry.items():
+            if canonical_addr in addrs:
+                addrs.remove(canonical_addr)
+                uid = registered_uid
                 # remove the uid entry entirely when it
                 # has no remaining addrs.
                 if not addrs:
-                    del self._registry[_uid]
+                    del self._registry[registered_uid]
+
                 break
 
         if uid:
@@ -261,7 +307,7 @@ class Registrar(Actor):
         log.warning(
             report
             +
-            f'{addr!r}@{uid!r}'
+            f'{canonical_addr!r}@{uid!r}'
         )
         return uid
 

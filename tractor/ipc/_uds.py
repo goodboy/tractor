@@ -42,8 +42,10 @@ try:
 except ImportError:
     AF_UNIX = None
 import struct
+from types import GenericAlias
 from typing import (
     Any,
+    Literal,
     Type,
     TYPE_CHECKING,
     ClassVar,
@@ -77,10 +79,12 @@ if TYPE_CHECKING:
     # ONLY type-annots, the eager import costs
     # `import tractor` wall-time (gh #470).
     from multiaddr import Multiaddr
+    from tractor.discovery._addr import TaggedUnixAddress
     from tractor.runtime._runtime import Actor
 else:
+    # Keep runtime hints resolvable without importing `multiaddr`.
     Multiaddr = Any
-    Actor = Any
+    TaggedUnixAddress = Any
 
 
 # Platform-specific credential passing constants
@@ -126,7 +130,7 @@ HAS_UDS: bool = (
 
 def unwrap_sockpath(
     sockpath: Path,
-) -> tuple[Path, Path]:
+) -> tuple[Path, str]:
     return (
         sockpath.parent,
         sockpath.name,
@@ -147,7 +151,10 @@ class UDSAddress(
     # -[ ] need to check what other mult-transport frameworks do
     #     like zmq, nng, uri-spec et al!
     proto_key: ClassVar[str] = 'uds'
-    unwrapped_type: ClassVar[type] = tuple[str, int]
+    unwrapped_type: ClassVar[type|GenericAlias] = tuple[
+        Literal['unix'],
+        str,
+    ]
     def_bindspace: ClassVar[Path] = get_rt_dir()
 
     @property
@@ -165,7 +172,7 @@ class UDSAddress(
 
     @property
     def sockpath(self) -> Path:
-        return self.bindspace / self.filename
+        return Path(self.bindspace) / self.filename
 
     @property
     def is_valid(self) -> bool:
@@ -179,16 +186,37 @@ class UDSAddress(
     def from_addr(
         cls,
         addr: (
-            tuple[Path|str, Path|str]|Path|str
+            tuple[str|Path, str|Path]
+            |list[str|Path]
+            |Path
+            |str
         ),
     ) -> UDSAddress:
+        '''
+        Wrap a tagged Unix path, legacy pair, or native socket path.
+
+        Sequences contain a tag and full path or a directory and
+        filename. The ``uds`` tag is accepted on input; ``unwrap()``
+        emits ``unix``.
+
+        '''
         match addr:
-            case tuple()|list():
-                filedir = Path(addr[0])
-                filename = Path(addr[1])
+            case (
+                (('unix' | 'uds'), str()|Path() as sockpath)
+                |
+                [('unix' | 'uds'), str()|Path() as sockpath]
+            ):
+                path = Path(sockpath)
+                return UDSAddress(*unwrap_sockpath(path))
+
+            case (
+                (str()|Path() as filedir, str()|Path() as filename)
+                |
+                [str()|Path() as filedir, str()|Path() as filename]
+            ):
                 return UDSAddress(
-                    filedir=filedir,
-                    filename=filename,
+                    filedir=Path(filedir),
+                    filename=Path(filename),
                     # maybe_pid=pid,
                 )
             # NOTE, in case we ever decide to just `.unwrap()`
@@ -203,12 +231,10 @@ class UDSAddress(
                     f'{addr!r}\n'
                 )
 
-    def unwrap(self) -> tuple[str, int]:
-        # XXX NOTE, since this gets passed DIRECTLY to
-        # `.ipc._uds.open_unix_socket_w_passcred()`
+    def unwrap(self) -> TaggedUnixAddress:
         return (
-            str(self.filedir),
-            str(self.filename),
+            'unix',
+            str(self.sockpath),
         )
 
     @classmethod

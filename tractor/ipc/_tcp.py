@@ -19,9 +19,11 @@ TCP implementation of tractor.ipc._transport.MsgTransport protocol
 '''
 from __future__ import annotations
 import ipaddress
+from types import GenericAlias
 from typing import (
     Any,
     ClassVar,
+    Literal,
     TYPE_CHECKING,
 )
 # from contextlib import (
@@ -47,8 +49,11 @@ if TYPE_CHECKING:
     # ONLY type-annots, the eager import costs
     # `import tractor` wall-time (gh #470).
     from multiaddr import Multiaddr
+    from tractor.discovery._addr import TaggedTCPAddress
 else:
+    # Keep runtime hints resolvable without importing `multiaddr`.
     Multiaddr = Any
+    TaggedTCPAddress = Any
 
 
 log = get_logger()
@@ -70,7 +75,11 @@ class TCPAddress(
             ) from valerr
 
     proto_key: ClassVar[str] = 'tcp'
-    unwrapped_type: ClassVar[type] = tuple[str, int]
+    unwrapped_type: ClassVar[type|GenericAlias] = tuple[
+        Literal['tcp'],
+        str,
+        int,
+    ]
     def_bindspace: ClassVar[str] = '127.0.0.1'
 
     # ?TODO, actually validate ipv4/6 with stdlib's `ipaddress`
@@ -112,19 +121,49 @@ class TCPAddress(
     @classmethod
     def from_addr(
         cls,
-        addr: tuple[str, int]
+        addr: (
+            TaggedTCPAddress
+            |tuple[str, int]
+            |tuple[str, int, int, int]
+            |list[str|int]
+        ),
     ) -> TCPAddress:
+        '''
+        Wrap a tagged address, legacy pair, or IPv6 socket address.
+
+        IPv6 ``socket.getsockname()`` and ``socket.getpeername()``
+        can return ``(host, port, flowinfo, scope_id)``. Keep the
+        host and port; ``TCPAddress`` does not store the last two.
+
+        '''
         match addr:
-            case (str(), int()):
-                return TCPAddress(addr[0], addr[1])
+            case (
+                ('tcp', str() as host, int() as port)
+                |
+                ['tcp', str() as host, int() as port]
+                |
+                (str() as host, int() as port)
+                |
+                [str() as host, int() as port]
+                |
+                # Native IPv6 sockaddr: ignore flowinfo and scope_id.
+                (
+                    str() as host,
+                    int() as port,
+                    int(),
+                    int(),
+                )
+            ):
+                return TCPAddress(host, port)
             case _:
                 raise ValueError(
                     f'Invalid unwrapped address for {cls}\n'
                     f'{addr}\n'
                 )
 
-    def unwrap(self) -> tuple[str, int]:
+    def unwrap(self) -> TaggedTCPAddress:
         return (
+            self.proto_key,
             self._host,
             self._port,
         )
@@ -223,7 +262,8 @@ class MsgpackTCPStream(MsgpackTransport):
         **kwargs
     ) -> MsgpackTCPStream:
         stream = await trio.open_tcp_stream(
-            *destaddr.unwrap(),
+            destaddr._host,
+            destaddr._port,
             **kwargs
         )
         return MsgpackTCPStream(
