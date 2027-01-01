@@ -17,8 +17,9 @@ transport may currently be enabled per actor.
 Address declarations still accept the legacy ``(host, port)``
 TCP pair and ``(directory, filename)`` UDS pair. Wrapped addresses
 emit canonical, protocol-tagged tuples: ``('tcp', host, port)``
-and ``('unix', path)``. For the full layering story — transport
-protocols, the IPC server, address types and the msg loop — see
+and ``('unix', path)``. A legacy UDS directory named ``unix`` or
+``uds`` needs a ``./`` prefix to distinguish it from an input tag.
+For address examples and the IPC layering story, see
 :doc:`/explain/architecture`.
 
 .. currentmodule:: tractor

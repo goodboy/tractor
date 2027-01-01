@@ -121,6 +121,13 @@ Address declarations and serialized values have distinct spellings:
 The runtime accepts either declaration spelling, wraps it at the
 boundary and emits the canonical tagged form.
 
+For UDS pairs, the tags ``'unix'`` and ``'uds'`` take precedence
+as the first string. For example, ``('unix', 'worker.sock')`` names
+``worker.sock`` in the current directory, not ``unix/worker.sock``.
+For a legacy relative directory named ``unix`` or ``uds``, prefix
+it with ``./``: ``('./unix', 'worker.sock')``. You can also pass
+an explicit tagged path: ``('unix', 'unix/worker.sock')``.
+
 Actors sharing a registrar are expected to run the same Tractor
 version; the runtime does not negotiate address formats between
 versions.

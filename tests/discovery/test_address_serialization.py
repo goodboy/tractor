@@ -65,6 +65,26 @@ def test_decode_tagged_unix_address(
     )
 
 
+@pytest.mark.parametrize('tag', ['unix', 'uds'])
+def test_relative_unix_tag_takes_precedence(tag: str):
+    '''
+    Distinguish a relative tagged path from a legacy UDS pair.
+
+    - Both declarations contain two strings. An exact ``unix`` or
+      ``uds`` tag must select the complete path, not a directory.
+
+    - Add ``./`` to the first string to select the legacy directory
+      instead. Check both canonical paths without binding a socket.
+
+    '''
+    tagged_addr = wrap_address(addr=(tag, 'worker.sock'))
+    legacy_addr = wrap_address(addr=(f'./{tag}', 'worker.sock'))
+    legacy_path = f'{tag}/worker.sock'
+
+    assert tagged_addr.unwrap() == ('unix', 'worker.sock')
+    assert legacy_addr.unwrap() == ('unix', legacy_path)
+
+
 @pytest.mark.parametrize(
     'value, expected_type',
     [
