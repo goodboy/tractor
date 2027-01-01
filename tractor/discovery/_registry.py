@@ -195,7 +195,7 @@ class Registrar(Actor):
           callers waiting in ``Registrar.wait_for_actor()``.
 
         '''
-        name: str = str(uid[0])
+        name = str(uid[0])
         uid = (name, str(uid[1]))
         wrapped_addr: Address|TunnelledAddress = wrap_address(addr)
         canonical_addr: UnwrappedAddress = wrapped_addr.unwrap()

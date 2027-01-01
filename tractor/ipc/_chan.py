@@ -186,14 +186,19 @@ class Channel:
     @classmethod
     async def from_addr(
         cls,
-        addr: UnwrappedAddress|Address|TunnelledAddress,
+        addr: (
+            UnwrappedAddress
+            |Address
+            |TunnelledAddress
+        ),
         **kwargs,
     ) -> Channel:
         '''
         Connect a channel to the address's IPC transport.
 
-        A tunnel annotation describes an already configured route;
-        ``Channel.from_addr()`` opens only the overlay connection.
+        For a ``TunnelledAddress``, dial the final transport socket
+        described by its overlay. The tunnel must already be
+        configured; ``Channel.from_addr()`` does not open it.
 
         '''
         if not is_wrapped_addr(addr):
@@ -564,7 +569,11 @@ class Channel:
 
 @acm
 async def _connect_chan(
-    addr: UnwrappedAddress|Address|TunnelledAddress,
+    addr: (
+        UnwrappedAddress
+        |Address
+        |TunnelledAddress
+    ),
     close_timeout: float|None = None,
 ) -> typing.AsyncGenerator[Channel, None]:
     '''

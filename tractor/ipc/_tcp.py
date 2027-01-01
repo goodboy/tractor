@@ -19,9 +19,10 @@ TCP implementation of tractor.ipc._transport.MsgTransport protocol
 '''
 from __future__ import annotations
 import ipaddress
+from types import GenericAlias
 from typing import (
-    Any,
     ClassVar,
+    Literal,
     TYPE_CHECKING,
 )
 # from contextlib import (
@@ -47,10 +48,10 @@ if TYPE_CHECKING:
     # ONLY type-annots, the eager import costs
     # `import tractor` wall-time (gh #470).
     from multiaddr import Multiaddr
-    from tractor.discovery._addr import TaggedTCPAddress
-else:
-    Multiaddr = Any
-    TaggedTCPAddress = Any
+    from tractor.discovery._addr import (
+        LegacyTCPAddress,
+        TaggedTCPAddress,
+    )
 
 
 log = get_logger()
@@ -72,7 +73,11 @@ class TCPAddress(
             ) from valerr
 
     proto_key: ClassVar[str] = 'tcp'
-    unwrapped_type: ClassVar[type] = tuple
+    unwrapped_type: ClassVar[type|GenericAlias] = tuple[
+        Literal['tcp'],
+        str,
+        int,
+    ]
     def_bindspace: ClassVar[str] = '127.0.0.1'
 
     # ?TODO, actually validate ipv4/6 with stdlib's `ipaddress`
@@ -114,8 +119,21 @@ class TCPAddress(
     @classmethod
     def from_addr(
         cls,
-        addr: tuple|list,
+        addr: (
+            TaggedTCPAddress
+            |LegacyTCPAddress
+            |tuple[str, int, int, int]
+            |list[str|int]
+        ),
     ) -> TCPAddress:
+        '''
+        Wrap a tagged address, legacy pair, or IPv6 socket address.
+
+        IPv6 ``socket.getsockname()`` and ``socket.getpeername()``
+        can return ``(host, port, flowinfo, scope_id)``. Keep the
+        host and port; ``TCPAddress`` does not store the last two.
+
+        '''
         match addr:
             case (
                 ('tcp', str() as host, int() as port)
@@ -126,6 +144,7 @@ class TCPAddress(
                 |
                 [str() as host, int() as port]
                 |
+                # Native IPv6 sockaddr: ignore flowinfo and scope_id.
                 (
                     str() as host,
                     int() as port,

@@ -14,9 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 from __future__ import annotations
+from types import GenericAlias
 from uuid import uuid4
 from typing import (
-    Any,
     Protocol,
     ClassVar,
     Literal,
@@ -46,9 +46,6 @@ if TYPE_CHECKING:
         TunnelledAddress,
     )
     from ..runtime._runtime import Actor
-else:
-    Actor = Any
-    TunnelledAddress = Any
 
 log = get_logger()
 
@@ -112,7 +109,7 @@ UnwrappedAddress = TaggedAddress
 # TODO, maybe rename to `SocketAddress`?
 class Address(Protocol):
     proto_key: ClassVar[str]
-    unwrapped_type: ClassVar[type]
+    unwrapped_type: ClassVar[type|GenericAlias]
 
     # TODO, i feel like an `.is_bound()` is a better thing to
     # support?
@@ -234,11 +231,15 @@ def get_address_cls(name: str) -> Type[Address]:
 
 
 def is_wrapped_addr(addr: object) -> bool:
-    # XXX NOTE, a `TunnelledAddress` is genuinely "wrapped" but is
-    # deliberately NOT in `_address_types`: it has no
-    # `MsgTransport` of its own (a tunnel is transparent to
-    # `socket(2)`), so it gets no proto-key entry. See `._tunnel`.
+    '''
+    Check for an already wrapped transport address or tunnel.
+
+    ``TunnelledAddress`` counts as wrapped but isn't registered in
+    ``_address_types`` because it has no ``MsgTransport`` of its own.
+
+    '''
     from ._tunnel import TunnelledAddress
+
     return (
         type(addr) in _address_types.values()
         or

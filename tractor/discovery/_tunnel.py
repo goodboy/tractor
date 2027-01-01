@@ -1,4 +1,4 @@
-# tractor: structured concurrent "actors".
+# tractor: distributed structured concurrency.
 # Copyright 2018-eternity Tyler Goodlet.
 
 # This program is free software: you can redistribute it and/or modify

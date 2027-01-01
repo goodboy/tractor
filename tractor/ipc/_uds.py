@@ -42,8 +42,9 @@ try:
 except ImportError:
     AF_UNIX = None
 import struct
+from types import GenericAlias
 from typing import (
-    Any,
+    Literal,
     Type,
     TYPE_CHECKING,
     ClassVar,
@@ -79,10 +80,6 @@ if TYPE_CHECKING:
     from multiaddr import Multiaddr
     from tractor.discovery._addr import TaggedUnixAddress
     from tractor.runtime._runtime import Actor
-else:
-    Multiaddr = Any
-    Actor = Any
-    TaggedUnixAddress = Any
 
 
 # Platform-specific credential passing constants
@@ -128,7 +125,7 @@ HAS_UDS: bool = (
 
 def unwrap_sockpath(
     sockpath: Path,
-) -> tuple[Path, Path]:
+) -> tuple[Path, str]:
     return (
         sockpath.parent,
         sockpath.name,
@@ -149,7 +146,10 @@ class UDSAddress(
     # -[ ] need to check what other mult-transport frameworks do
     #     like zmq, nng, uri-spec et al!
     proto_key: ClassVar[str] = 'uds'
-    unwrapped_type: ClassVar[type] = tuple
+    unwrapped_type: ClassVar[type|GenericAlias] = tuple[
+        Literal['unix'],
+        str,
+    ]
     def_bindspace: ClassVar[Path] = get_rt_dir()
 
     @property
@@ -181,9 +181,20 @@ class UDSAddress(
     def from_addr(
         cls,
         addr: (
-            tuple|list|Path|str
+            tuple[str|Path, str|Path]
+            |list[str|Path]
+            |Path
+            |str
         ),
     ) -> UDSAddress:
+        '''
+        Wrap a tagged Unix path, legacy pair, or native socket path.
+
+        Sequences contain a tag and full path or a directory and
+        filename. The ``uds`` tag is accepted on input; ``unwrap()``
+        emits ``unix``.
+
+        '''
         match addr:
             case (
                 (('unix' | 'uds'), str()|Path() as sockpath)

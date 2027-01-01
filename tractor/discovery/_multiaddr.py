@@ -27,24 +27,20 @@ Multiaddress support using the upstream `py-multiaddr` lib
 from __future__ import annotations
 import ipaddress
 from pathlib import Path
-from typing import (
-    Any,
-    TYPE_CHECKING,
-)
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     # NOTE, `multiaddr` is lazy-imported at first use
     # (in the fns below) to keep it off the eager
     # `import tractor` path (gh #470).
     from multiaddr import Multiaddr
-    from tractor.discovery._addr import Address
-    from tractor.discovery._tunnel import (
-        TunnelledAddress,
+    from ._addr import (
+        Address,
+        LegacyUnwrappedAddress,
+        TaggedAddress,
+        TaggedUDSAlias,
     )
-else:
-    Multiaddr = Any
-    Address = Any
-    TunnelledAddress = Any
+    from ._tunnel import TunnelledAddress
 
 # map from tractor-internal `proto_key` identifiers
 # to the standard multiaddr protocol name strings.
@@ -61,7 +57,7 @@ _maddr_to_tpt_proto: dict[str, str] = {
 
 
 def mk_maddr(
-    addr: 'Address|TunnelledAddress',
+    addr: Address|TunnelledAddress,
 ) -> Multiaddr:
     '''
     Construct a `Multiaddr` from a tractor `Address` instance,
@@ -104,6 +100,7 @@ def mk_maddr(
             )
 
         case 'uds':
+            sockpath: str
             _, sockpath = addr.unwrap()
             # NOTE, strip any leading `/` to avoid
             # double-slash `/unix//run/..` which the
@@ -117,7 +114,7 @@ def mk_maddr(
 
 def parse_maddr(
     maddr_str: str,
-) -> 'Address|TunnelledAddress':
+) -> Address|TunnelledAddress:
     '''
     Parse a multiaddr string into an address or tunnel declaration.
 
@@ -140,7 +137,9 @@ def parse_maddr(
         if '/wg/' in maddr_str:
             from ._tunnel import _wg_proto_code
             _wg_proto_code()
+
         raise
+
     proto_names: list[str] = [
         p.name for p in maddr.protocols()
     ]
@@ -182,7 +181,9 @@ type EndpointsTable = dict[
     str,
     list[
         str
-        |tuple
+        |TaggedAddress
+        |TaggedUDSAlias
+        |LegacyUnwrappedAddress
         |list[str|int]
         |Address
         |TunnelledAddress
@@ -191,9 +192,9 @@ type EndpointsTable = dict[
 
 # output table: actor/service name -> list of wrapped address
 # declarations ready for bindspace handling.
-ParsedEndpoints = dict[
-    str,                    # actor/service name
-    list['Address|TunnelledAddress'],
+type ParsedEndpoints = dict[
+    str,  # actor/service name
+    list[Address|TunnelledAddress],
 ]
 
 

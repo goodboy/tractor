@@ -664,6 +664,8 @@ class Endpoint(Struct):
         )
 
     async def start_listener(self) -> SocketListener:
+        # Dispatch through the module declaring the concrete address
+        # type. `_serve_ipc_eps()` peels any tunnel before this call.
         tpt_mod: ModuleType = inspect.getmodule(self.addr)
         lstnr: SocketListener = await tpt_mod.start_listener(
             addr=self.addr,
@@ -1079,9 +1081,9 @@ async def _serve_ipc_eps(
     - Publish the bound ``Endpoint`` list to ``Server.listen_on()``
       after ``trio.serve_listeners()`` signals readiness.
 
-    - Keep the listeners alive until the server shuts down. Accepted
-      connections use ``stream_handler_tn`` and can outlive the
-      listener tasks.
+    - Own the listener tasks in the local ``listen_tn`` until the
+      server shuts down. Accepted connections run in the separate
+      ``stream_handler_tn`` and can outlive the listener tasks.
 
     '''
     from ..discovery._tunnel import strip_tunnels
@@ -1096,8 +1098,6 @@ async def _serve_ipc_eps(
             listeners: list[trio.abc.Listener] = []
             declared_addr: Address|TunnelledAddress
             for declared_addr in listen_addrs:
-                # `Endpoint.start_listener()` looks up the backend
-                # in the module that declares `Endpoint.addr`'s type.
                 addr: Address = strip_tunnels(declared_addr)
                 ep = Endpoint(
                     addr=addr,

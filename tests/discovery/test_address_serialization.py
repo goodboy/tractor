@@ -175,7 +175,7 @@ def test_registrar_rejects_unbound_tcp_address():
       registrar neither stores the address nor wakes the waiter.
 
     '''
-    name: str = 'service'
+    name = 'service'
     uid: tuple[str, str] = (name, 'service-uid')
     addr: TaggedTCPAddress = ('tcp', '127.0.0.1', 0)
 
@@ -184,8 +184,8 @@ def test_registrar_rejects_unbound_tcp_address():
         Check registrar state before and after the rejected call.
 
         '''
-        waiter: trio.Event = trio.Event()
-        registrar: SimpleNamespace = SimpleNamespace(
+        waiter = trio.Event()
+        registrar = SimpleNamespace(
             _registry={},
             _waiters={name: [waiter]},
         )
@@ -199,7 +199,7 @@ def test_registrar_rejects_unbound_tcp_address():
                 addr=addr,
             )
 
-        error: str = str(raised.value)
+        error = str(raised.value)
         assert repr(uid) in error
         assert repr(addr) in error
         assert registrar._registry == {}
